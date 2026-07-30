@@ -13,8 +13,8 @@ COPY pyproject.toml uv.lock ./
 # Install dependencies (frozen = exact versions from uv.lock)
 RUN uv sync --frozen
 
-# Copy source code (build context = apps/dfm-v2, see railway.json rootDirectory)
-COPY main.py models.py scoring.py ./
+# Copy source code (build context = this repo's root, see railway.json)
+COPY main.py models.py scoring.py analysis_cache.py material_thresholds.py rate_limit.py ./
 COPY checks/ ./checks/
 
 # Railway provides the PORT env var dynamically
