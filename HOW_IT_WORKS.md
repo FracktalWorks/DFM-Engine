@@ -25,7 +25,7 @@ process — that isolation is deliberate, see the module docstrings in
 
 ```
 UploadFile
-  -> _save_upload_to_temp()               (main.py) — 50MB cap, writes to a temp file
+  -> _save_upload_to_temp()               (main.py) — 100MB cap, writes to a temp file
   -> resolve_thresholds(materialKey, ...)  (material_thresholds.py) — see §4
   -> check_mesh_integrity(temp_path)       (checks/mesh_integrity.py) — loads the mesh; M8 runs first
        |

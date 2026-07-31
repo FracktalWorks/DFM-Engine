@@ -66,7 +66,7 @@ app.add_middleware(
 
 # Public, unauthenticated upload endpoint — cap file size so an anonymous
 # caller can't push arbitrarily large files at this service.
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50MB
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB — must match apps/backend's dfm.py/upload.py and CustomerHomePage.tsx's client-side cap
 
 
 async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
@@ -83,7 +83,7 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
+                    raise HTTPException(status_code=413, detail="File exceeds the 100MB limit.")
                 hasher.update(chunk)
                 f.write(chunk)
     except HTTPException:
