@@ -66,7 +66,7 @@ app.add_middleware(
 
 # Public, unauthenticated upload endpoint — cap file size so an anonymous
 # caller can't push arbitrarily large files at this service.
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB — must match apps/backend's dfm.py/upload.py and CustomerHomePage.tsx's client-side cap
+MAX_UPLOAD_BYTES = 50 * 1000 * 1000  # 50MB (decimal) — must match apps/backend's dfm.py/upload.py and every frontend client-side cap, all of which tie to Supabase's real bucket file_size_limit (also 50MB decimal). Was raised to 100MB here, then found live that the app-wide 100MB was never actually deliverable -- Supabase itself has always capped uploads well below that, so files between 50-100MB passed every check up to this one and then 413'd invisibly at the one layer that actually enforced a real limit. Reverted back to the number that's actually true everywhere.
 
 
 async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
@@ -83,7 +83,7 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="File exceeds the 100MB limit.")
+                    raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
                 hasher.update(chunk)
                 f.write(chunk)
     except HTTPException:
