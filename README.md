@@ -39,14 +39,19 @@ rate limiting.
 
 ## Deploy
 
-Deployed to Railway via `.github/workflows/deploy.yml` on push to `main`
-(`railway.json` — Dockerfile build, `GET /health` healthcheck). Requires
-`RAILWAY_TOKEN`/`RAILWAY_PROJECT_ID` repo secrets.
+Deployed to Render as its own free Web Service (Dockerfile build,
+`GET /health` healthcheck) — see `FracktalWorks/fracktal-ops`'s
+`docs/RENDER-DEPLOY.md` for the full runbook (this repo is connected
+directly as the service's source, not deployed through `fracktal-ops`).
+`.github/workflows/tests.yml` runs `test_dfm.py` on push/PR to `main`;
+it no longer auto-deploys — Render's own GitHub integration handles
+deploy-on-push once the service is connected.
 
 ## Consumers
 
-- `fracktal-ops/apps/backend` — server-to-server calls via `DFM_SERVICE_URL`
-  (prefer Railway private networking when both are deployed there).
+- `fracktal-ops/apps/backend` — server-to-server calls via
+  `DFM_SERVICE_URL` (a public Render URL — no private networking on the
+  free tier, unlike the Railway setup this replaced).
 - `fracktal-ops/apps/frontend` — the public `/dfm-check` tool calls this
   service directly from the browser via `VITE_DFM_API` (must be a public
   URL, not a private-networking hostname).
