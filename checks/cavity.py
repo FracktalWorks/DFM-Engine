@@ -43,6 +43,12 @@ from models import CavityResult, NarrowOpening, TrappedCavity
 MAX_FACE_INDICES = 10_000  # generous cap for plain-int lists (cheap vs. [x,y,z] location arrays)
 MIN_CAVITY_VOLUME_MM3 = 1.0  # noise floor -- a ~0mm3 "cavity" is numerical debris, not a real manufacturing concern
 MAX_REPORTED_CAVITIES = 20  # bound marker/payload size, same convention as every other capped list
+MAX_BOUNDARY_EDGES_FOR_LOOP_GROUPING = 20_000  # same cap/reasoning as mesh_integrity.py's boundary-loop walk and
+# sharp_corners.py's edge-clustering walk: a genuinely pathological mesh (noisy scan data, widespread bad
+# topology) can produce tens of thousands of boundary edges, and this check runs unconditionally on EVERY
+# upload (not gated behind any prior condition, unlike sharp_corners's cluster-vs-fallback split) -- past this
+# many edges the per-step adjacency-list walk becomes real latency for a mesh that's almost certainly not
+# manufacturable anyway, so bail out of cavity-access analysis entirely rather than grinding through it.
 
 
 def _bbox_contains(outer: trimesh.Trimesh, inner: trimesh.Trimesh) -> bool:
@@ -148,6 +154,8 @@ def _boundary_loops(mesh: trimesh.Trimesh) -> list[list[int]]:
         # tuple-converted, since the graph walk below expects tuples.
         edges = mesh.edges_sorted
         boundary_indices = grouping.group_rows(edges, require_count=1)
+        if len(boundary_indices) > MAX_BOUNDARY_EDGES_FOR_LOOP_GROUPING:
+            return []
         boundary_edges = [tuple(e) for e in edges[boundary_indices]]
     except Exception:
         return []

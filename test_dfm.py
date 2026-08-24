@@ -9,6 +9,7 @@ import unittest
 import tempfile
 import os
 import math
+import time
 
 import numpy as np
 import trimesh
@@ -448,6 +449,36 @@ class TestCavity(unittest.TestCase):
         openings, opening_count, _ = check_cavity_access(sphere)
         self.assertEqual(len(openings), 0)
         self.assertEqual(opening_count, 0)
+
+    def test_cavity_access_bails_out_safely_on_pathological_boundary_edge_count(self):
+        """Safety-valve proof: check_cavity_access()'s boundary-loop walk is
+        structurally identical to mesh_integrity.py's hole-loop walk and
+        sharp_corners.py's edge-clustering walk, both of which already cap
+        at 20,000 to bound worst-case latency on a public, anonymous-upload
+        endpoint -- this one didn't, and unlike sharp_corners's walk (only
+        reached after a size check on sharp edges), it isn't gated behind
+        any prior condition, so it ran the full walk unconditionally on
+        every single upload. A mesh with tens of thousands of disjoint
+        boundary edges (simulating badly broken/noisy scan geometry) must
+        bail out with an empty result quickly instead of grinding through
+        the full adjacency-map walk."""
+        n_triangles = 8000  # 3 boundary edges each, disjoint -- 24,000 total, over the 20,000 cap
+        vertices = []
+        faces = []
+        for i in range(n_triangles):
+            base = i * 10.0
+            vertices.extend([[base, 0.0, 0.0], [base + 1.0, 0.0, 0.0], [base, 1.0, 0.0]])
+            faces.append([i * 3, i * 3 + 1, i * 3 + 2])
+        mesh = trimesh.Trimesh(vertices=np.array(vertices), faces=np.array(faces), process=False)
+
+        start = time.perf_counter()
+        openings, opening_count, face_indices = check_cavity_access(mesh)
+        elapsed = time.perf_counter() - start
+
+        self.assertEqual(openings, [])
+        self.assertEqual(opening_count, 0)
+        self.assertEqual(face_indices, [])
+        self.assertLess(elapsed, 5.0)  # should bail out almost immediately, not walk 24k boundary edges
 
 
 def _l_bracket_mesh(footprint=None, height=10.0):
