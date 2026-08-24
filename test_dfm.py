@@ -11,6 +11,7 @@ import os
 import math
 import time
 import asyncio
+import io
 
 import numpy as np
 import trimesh
@@ -25,8 +26,14 @@ from checks.warping import check_warping_risk
 from checks.build_volume import check_build_volume
 from checks.orientation import auto_orient
 from scoring import build_report_summary
-from material_thresholds import resolve_thresholds, DEFAULT_MIN_WALL_THICKNESS_MM, DEFAULT_MAX_OVERHANG_ANGLE_DEG
+from material_thresholds import (
+    resolve_thresholds, resolve_support_thresholds,
+    DEFAULT_MIN_WALL_THICKNESS_MM, DEFAULT_MAX_OVERHANG_ANGLE_DEG,
+    DEFAULT_MAX_BRIDGE_SPAN_MM, DEFAULT_WARP_SAFE_AREA_MM2,
+)
 import analysis_cache
+import main
+from starlette.datastructures import UploadFile
 from models import MeshIntegrityResult, OverhangResult, ThinWallResult, CavityResult, SupportRiskResult, WarpingRiskResult, SharpCornerResult, TrappedOverhang, TrappedCavity
 
 
@@ -926,6 +933,76 @@ class TestMaterialThresholds(unittest.TestCase):
         self.assertEqual(overhang, 30.0)
 
 
+class TestProcessFamilyThresholds(unittest.TestCase):
+    """Phase 1 of docs/DFM-SEQUENCING-AND-PROCESS-PLAN.md: process_family
+    changes threshold RESOLUTION only -- no new check logic, nothing
+    disabled. The two things that matter most: every existing caller (who
+    never heard of process_family) must be byte-identical to before, and a
+    caller who DOES pass a non-FDM process_family must get genuinely
+    different numbers back."""
+
+    def test_omitted_process_family_is_byte_identical_to_explicit_fdm(self):
+        without = resolve_thresholds(None, None, None)
+        with_fdm = resolve_thresholds(None, None, None, process_family="fdm")
+        self.assertEqual(without, with_fdm)
+        self.assertEqual(without, (DEFAULT_MIN_WALL_THICKNESS_MM, DEFAULT_MAX_OVERHANG_ANGLE_DEG))
+
+        without_support = resolve_support_thresholds(None)
+        with_fdm_support = resolve_support_thresholds(None, process_family="fdm")
+        self.assertEqual(without_support, with_fdm_support)
+        self.assertEqual(without_support, (DEFAULT_MAX_BRIDGE_SPAN_MM, DEFAULT_WARP_SAFE_AREA_MM2))
+
+    def test_sla_process_family_genuinely_changes_wall_thickness_and_overhang(self):
+        """The concrete example the task asks to prove: passing
+        process_family='sla' must change the resolved Wall Thickness
+        threshold (and, per the plan, the numeric overhang/bridge-span
+        convention too)."""
+        thin, overhang = resolve_thresholds(None, None, None, process_family="sla")
+        self.assertEqual(thin, 0.5)
+        self.assertEqual(overhang, 30.0)
+        self.assertNotEqual(thin, DEFAULT_MIN_WALL_THICKNESS_MM)
+        self.assertNotEqual(overhang, DEFAULT_MAX_OVERHANG_ANGLE_DEG)
+
+        bridge, warp = resolve_support_thresholds(None, process_family="sla")
+        self.assertEqual(bridge, 15.0)
+        self.assertEqual(warp, 4000.0)
+
+    def test_sls_and_mjf_process_family_changes_wall_thickness_only(self):
+        """SLS/MJF get their own (thinner) wall-thickness minimum, per the
+        plan's "SLS/MJF ~0.7-1mm" guidance -- overhang/bridge/warp are
+        deliberately left at the FDM/global numbers (a documented Phase 1.5
+        placeholder, powder-bed support-free behavior isn't modeled yet)."""
+        thin_sls, overhang_sls = resolve_thresholds(None, None, None, process_family="sls")
+        self.assertEqual(thin_sls, 0.7)
+        self.assertEqual(overhang_sls, DEFAULT_MAX_OVERHANG_ANGLE_DEG)
+
+        thin_mjf, overhang_mjf = resolve_thresholds(None, None, None, process_family="mjf")
+        self.assertEqual(thin_mjf, 0.7)
+        self.assertEqual(overhang_mjf, DEFAULT_MAX_OVERHANG_ANGLE_DEG)
+
+    def test_explicit_value_still_wins_over_process_family(self):
+        thin, overhang = resolve_thresholds(None, 1.75, 22.0, process_family="sla")
+        self.assertEqual((thin, overhang), (1.75, 22.0))
+
+    def test_material_key_still_wins_over_a_mismatched_process_family(self):
+        """A materialKey match always wins today, even against a declared
+        process_family it wasn't authored for -- MATERIAL_THRESHOLDS isn't
+        process-scoped yet (see material_thresholds.py's module docstring).
+        Documents current behavior, not a claim it's the ideal outcome for
+        a genuinely mismatched combo."""
+        thin, overhang = resolve_thresholds("pla", None, None, process_family="sla")
+        self.assertEqual(thin, 0.8)  # PLA's own value, not SLA's 0.5
+
+    def test_unrecognized_process_family_falls_back_to_fdm_defaults(self):
+        thin, overhang = resolve_thresholds(None, None, None, process_family="some-future-process")
+        self.assertEqual((thin, overhang), (DEFAULT_MIN_WALL_THICKNESS_MM, DEFAULT_MAX_OVERHANG_ANGLE_DEG))
+
+    def test_process_family_is_case_and_whitespace_insensitive(self):
+        thin, overhang = resolve_thresholds(None, None, None, process_family="  SLA  ")
+        self.assertEqual(thin, 0.5)
+        self.assertEqual(overhang, 30.0)
+
+
 class TestAnalysisCache(unittest.TestCase):
     """Proof of the /analyze speedup: re-analyzing the same uploaded file
     with only a different materialKey must reuse the parsed mesh and every
@@ -1073,6 +1150,44 @@ class TestAnalysisCache(unittest.TestCase):
         second = asyncio.run(analysis_cache.coalesced_compute("seq-key", compute))
         self.assertEqual((first, second), (1, 2))
         self.assertEqual(call_count["n"], 2)
+
+
+class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
+    """End-to-end proof that main.py's /analyze endpoint is actually WIRED
+    to material_thresholds.py's process_family resolution -- TestProcessFamilyThresholds
+    above proves the resolution function itself is correct in isolation, this
+    proves the real endpoint parameter reaches it. Calls main.analyze_full()
+    directly as a coroutine (bypassing the HTTP/ASGI layer, since httpx isn't
+    installed in this venv for a TestClient) with a real UploadFile."""
+
+    def setUp(self):
+        analysis_cache._cache.clear()
+
+    @staticmethod
+    def _make_upload(mesh: trimesh.Trimesh) -> UploadFile:
+        stl_bytes = mesh.export(file_type="stl")
+        if isinstance(stl_bytes, str):
+            stl_bytes = stl_bytes.encode()
+        return UploadFile(file=io.BytesIO(stl_bytes), filename="part.stl")
+
+    def _analyze(self, mesh, **kwargs):
+        params = dict(
+            overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
+            bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+        )
+        params.update(kwargs)
+        return asyncio.run(main.analyze_full(file=self._make_upload(mesh), **params))
+
+    def test_omitted_process_family_uses_fdm_wall_thickness_limit(self):
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        report = self._analyze(mesh)
+        self.assertEqual(report.wall_thickness.limit_mm, DEFAULT_MIN_WALL_THICKNESS_MM)
+
+    def test_process_family_sla_changes_the_real_endpoints_wall_thickness_limit(self):
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        report = self._analyze(mesh, processFamily="sla")
+        self.assertEqual(report.wall_thickness.limit_mm, 0.5)
+        self.assertNotEqual(report.wall_thickness.limit_mm, DEFAULT_MIN_WALL_THICKNESS_MM)
 
 
 if __name__ == "__main__":

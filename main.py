@@ -110,12 +110,19 @@ async def analyze_full(
     bedZ: float = Form(None),
     autoOrient: bool = Form(False),
     materialKey: Optional[str] = Form(None, description="e.g. 'pla', 'tpu', 'cf-nylon' — resolves material-specific thin-wall/overhang thresholds when explicit values aren't given"),
+    processFamily: Optional[str] = Form(
+        None,
+        description="e.g. 'fdm', 'sla', 'sls', 'mjf' — defaults to 'fdm' for full backward compatibility. "
+                    "Resolves process-appropriate thin-wall/overhang/bridge-span/warp-area defaults when no "
+                    "materialKey match is found (Phase 1 of docs/DFM-SEQUENCING-AND-PROCESS-PLAN.md — "
+                    "numbers only, every check still runs the same FDM-shaped logic regardless of process).",
+    ),
 ):
     """Full DFM report — mesh integrity, overhang, wall thickness, cavity,
     bridging/trapped-overhang risk, warping risk, sharp corners, optional
     build-volume fit, optional auto-orient, and a composite score."""
-    thinWallLimit, overhangThreshold = resolve_thresholds(materialKey, thinWallLimit, overhangThreshold)
-    maxBridgeSpan, warpSafeArea = resolve_support_thresholds(materialKey)
+    thinWallLimit, overhangThreshold = resolve_thresholds(materialKey, thinWallLimit, overhangThreshold, processFamily)
+    maxBridgeSpan, warpSafeArea = resolve_support_thresholds(materialKey, process_family=processFamily)
     temp_path, cache_key = await _save_upload_to_temp(file)
     try:
         # Same file re-analyzed with only a different materialKey (the common
