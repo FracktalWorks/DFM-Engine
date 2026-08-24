@@ -78,48 +78,87 @@ def _generate_candidate_rotations(mesh: trimesh.Trimesh) -> List[Dict[str, float
     return candidates
 
 
-def _place_on_build_plate(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+def _place_on_build_plate(mesh: trimesh.Trimesh) -> np.ndarray:
+    """Translate mesh (in place) so its lowest point sits at z=0. Returns the
+    applied shift vector so callers can compose a transform matrix for it
+    (needed by _estimate_support_volume_mm3's ray-frame trick below) instead
+    of re-deriving it from before/after bounds."""
     min_z = mesh.bounds[0][2]
+    shift = np.array([0.0, 0.0, -min_z]) if min_z != 0.0 else np.zeros(3)
     if min_z != 0.0:
-        mesh.apply_translation([0, 0, -min_z])
-    return mesh
+        mesh.apply_translation(shift)
+    return shift
 
 
-def _estimate_support_volume_mm3(mesh: trimesh.Trimesh, threshold_angle_deg: float) -> float:
+def _estimate_support_volume_mm3(
+    rotated: trimesh.Trimesh,
+    threshold_angle_deg: float,
+    ray_mesh: trimesh.Trimesh,
+    pose_to_ray: np.ndarray,
+    ray_to_pose: np.ndarray,
+) -> float:
     """Rough support-material volume for this pose: for every overhang face,
     ray-cast straight down from its centroid and treat the drop to whatever's
     below (other solid geometry, or the plate) as a prism of support material
     (face_area x drop_height). This is the factor overhang_percentage alone
     can't capture -- two candidates can have identical overhang SURFACE AREA
     but very different support-material COST if one holds its overhangs close
-    to the plate and the other suspends them high up."""
-    dot = np.clip(mesh.face_normals[:, 2], -1.0, 1.0)
+    to the plate and the other suspends them high up.
+
+    Perf fix (the ~42x-ray-index-rebuild bug): trimesh's `.ray` accelerated
+    intersection index (RTree/embreex-backed) is a per-object cached property
+    that `mesh.copy()` does NOT carry over -- casting against `rotated`
+    itself, a fresh copy made for every one of up to ~43 candidates, rebuilt
+    that index from scratch ~43 times per /analyze call, which was by far
+    the dominant cost (and OOM risk) of auto-orient. Ray casting is
+    equivariant under a rigid transform: casting ray (o, d) against a mesh
+    transformed by M gives the same hit (mapped through M) as casting
+    (M^-1 @ o, rotation-only(M^-1) @ d) against the UNtransformed mesh. So
+    instead of rotating the mesh and re-casting, this rotates the RAYS into
+    `ray_mesh`'s frame (the original, as-uploaded mesh, held fixed across
+    every candidate) and casts against `ray_mesh.ray` -- built lazily on the
+    first candidate and reused (cached on that one object) for every
+    candidate after, instead of rebuilt per-candidate. Hit points are mapped
+    back into this candidate's pose frame afterward so the drop-height math
+    below is unchanged. Numerically equivalent to the old per-candidate
+    rebuild (same rays, same mesh, just evaluated in a different but
+    equivalent frame), not an approximation."""
+    dot = np.clip(rotated.face_normals[:, 2], -1.0, 1.0)
     angles_from_z_deg = np.degrees(np.arccos(dot))
     overhang_limit = 180.0 - threshold_angle_deg
 
-    face_areas = mesh.area_faces
-    plate_z = float(mesh.bounds[0][2])
-    on_plate_mask = mesh.triangles_center[:, 2] < (plate_z + 0.1)
+    face_areas = rotated.area_faces
+    plate_z = float(rotated.bounds[0][2])
+    on_plate_mask = rotated.triangles_center[:, 2] < (plate_z + 0.1)
     overhang_mask = (angles_from_z_deg > overhang_limit) & ~on_plate_mask & (face_areas >= 0.05)
 
     overhang_indices = np.where(overhang_mask)[0]
     if len(overhang_indices) == 0:
         return 0.0
 
-    centroids = mesh.triangles_center[overhang_indices]
-    normals = mesh.face_normals[overhang_indices]
-    ray_origins = centroids + normals * 0.01
-    ray_directions = np.tile(np.array([0.0, 0.0, -1.0]), (len(ray_origins), 1))
+    centroids = rotated.triangles_center[overhang_indices]
+    normals = rotated.face_normals[overhang_indices]
+    ray_origins_pose = centroids + normals * 0.01
+    ray_directions_pose = np.tile(np.array([0.0, 0.0, -1.0]), (len(ray_origins_pose), 1))
+
+    # Rotate the rays into ray_mesh's (original, un-rotated) frame instead of
+    # rotating the mesh -- see docstring above.
+    ray_origins_orig = tf.transform_points(ray_origins_pose, pose_to_ray)
+    direction_orig = pose_to_ray[:3, :3] @ np.array([0.0, 0.0, -1.0])
+    ray_directions_orig = np.tile(direction_orig, (len(ray_origins_pose), 1))
 
     try:
-        locations, index_ray, _ = mesh.ray.intersects_location(
-            ray_origins=ray_origins, ray_directions=ray_directions, multiple_hits=False,
+        locations, index_ray, _ = ray_mesh.ray.intersects_location(
+            ray_origins=ray_origins_orig, ray_directions=ray_directions_orig, multiple_hits=False,
         )
     except Exception:
         return 0.0
 
+    # Map hits back into this candidate's pose frame to read off pose-relative Z.
+    locations_pose = tf.transform_points(locations, ray_to_pose)
+
     hit_z_by_ray: dict[int, float] = {}
-    for loc, ray_idx in zip(locations, index_ray):
+    for loc, ray_idx in zip(locations_pose, index_ray):
         hit_z_by_ray[int(ray_idx)] = float(loc[2])
 
     total_volume = 0.0
@@ -161,9 +200,16 @@ def auto_orient(mesh: trimesh.Trimesh, threshold_angle_deg: float = 45.0) -> Aut
     scored: List[tuple] = []
 
     for rot in rotation_defs:
+        rot_matrix = _rotation_matrix(rot["rx"], rot["ry"], rot["rz"])
         rotated = mesh.copy()
-        rotated.apply_transform(_rotation_matrix(rot["rx"], rot["ry"], rot["rz"]))
-        _place_on_build_plate(rotated)
+        rotated.apply_transform(rot_matrix)
+        shift = _place_on_build_plate(rotated)
+        # ray_to_pose maps a point in `mesh`'s (original) frame into this
+        # candidate's rotated+placed frame: rotate first, then the plate
+        # shift -- matching the two apply_* calls just above, composed as
+        # one matrix instead of mutating a mesh copy per candidate.
+        ray_to_pose = tf.translation_matrix(shift) @ rot_matrix
+        pose_to_ray = np.linalg.inv(ray_to_pose)
         oh_result = analyze_overhangs(rotated, threshold_angle_deg)
 
         bbox_size = rotated.bounds[1] - rotated.bounds[0]
@@ -189,7 +235,9 @@ def auto_orient(mesh: trimesh.Trimesh, threshold_angle_deg: float = 45.0) -> Aut
         bbox_footprint_shadow = float(bbox_size[0] * bbox_size[1])
         base_contact_ratio = (footprint_area / bbox_footprint_shadow) if bbox_footprint_shadow > 1e-9 else 0.0
 
-        support_volume = _estimate_support_volume_mm3(rotated, threshold_angle_deg)
+        support_volume = _estimate_support_volume_mm3(
+            rotated, threshold_angle_deg, ray_mesh=mesh, pose_to_ray=pose_to_ray, ray_to_pose=ray_to_pose,
+        )
 
         scored.append((rot, oh_result.overhang_percentage, width_to_height_ratio, z_height, footprint_area, support_volume, base_contact_ratio))
 
