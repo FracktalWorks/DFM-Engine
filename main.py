@@ -134,7 +134,34 @@ async def analyze_full(
                 orient_result = await run_in_threadpool(auto_orient, mesh, overhangThreshold)
                 analysis_cache.set_auto_orient(cache_key, orient_result)
         else:
-            mesh_integrity, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
+            # Stampede protection: two near-simultaneous uploads of the same
+            # file both reach here as a cache miss (the real `await` above
+            # yields the event loop between the get() check and this point)
+            # -- coalesced_compute() ensures only one of them actually runs
+            # this expensive block; a concurrent second request awaits the
+            # first's result instead of redundantly recomputing it.
+            async def _compute_material_independent_results():
+                # Re-check the real cache first -- another request may have
+                # already finished and written to it while this request was
+                # deciding whether to become the coalescing leader.
+                already_cached = analysis_cache.get(cache_key)
+                if already_cached is not None:
+                    return (
+                        already_cached.mesh_integrity, already_cached.mesh,
+                        already_cached.cavity, already_cached.sharp_corners, already_cached.auto_orient,
+                    )
+                mesh_integrity_, mesh_ = await run_in_threadpool(check_mesh_integrity, temp_path)
+                if mesh_ is None:
+                    return mesh_integrity_, None, None, None, None
+                cavity_ = await run_in_threadpool(check_cavities, mesh_)
+                sharp_corners_ = await run_in_threadpool(check_sharp_corners, mesh_)
+                orient_result_ = await run_in_threadpool(auto_orient, mesh_, overhangThreshold) if autoOrient else None
+                analysis_cache.put(cache_key, mesh_, mesh_integrity_, cavity_, sharp_corners_, orient_result_)
+                return mesh_integrity_, mesh_, cavity_, sharp_corners_, orient_result_
+
+            mesh_integrity, mesh, cavity, sharp_corners, orient_result = await analysis_cache.coalesced_compute(
+                cache_key, _compute_material_independent_results
+            )
             if mesh is None:
                 score, checks, recommendations = build_report_summary(
                     mesh_integrity, None, None, None, None, None, None, None, thinWallLimit  # type: ignore[arg-type]
@@ -146,10 +173,13 @@ async def analyze_full(
                     warping_risk=_empty_warping_risk(warpSafeArea), sharp_corners=_empty_sharp_corners(),
                     build_volume=None, auto_orient=None, recommendations=recommendations,
                 )
-            cavity = await run_in_threadpool(check_cavities, mesh)
-            sharp_corners = await run_in_threadpool(check_sharp_corners, mesh)
-            orient_result = await run_in_threadpool(auto_orient, mesh, overhangThreshold) if autoOrient else None
-            analysis_cache.put(cache_key, mesh, mesh_integrity, cavity, sharp_corners, orient_result)
+            # A follower may have been handed a result computed for autoOrient=False
+            # by a leader that started slightly earlier -- top up auto-orient the
+            # same way the cache-hit branch above does, rather than silently
+            # returning a report without it.
+            if autoOrient and orient_result is None:
+                orient_result = await run_in_threadpool(auto_orient, mesh, overhangThreshold)
+                analysis_cache.set_auto_orient(cache_key, orient_result)
 
         overhang = await run_in_threadpool(analyze_overhangs, mesh, overhangThreshold)
         thin_wall = await run_in_threadpool(check_thin_walls, mesh, thinWallLimit, thinWallSamples)

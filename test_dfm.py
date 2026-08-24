@@ -10,6 +10,7 @@ import tempfile
 import os
 import math
 import time
+import asyncio
 
 import numpy as np
 import trimesh
@@ -990,6 +991,88 @@ class TestAnalysisCache(unittest.TestCase):
         self.assertEqual(len(analysis_cache._cache), analysis_cache.MAX_CACHE_ENTRIES)
         self.assertNotIn("key0", analysis_cache._cache)  # the oldest was evicted
         self.assertIn("one-more", analysis_cache._cache)
+
+    def test_coalesced_compute_runs_the_expensive_work_only_once_for_concurrent_callers(self):
+        """Stampede protection proof: two callers racing on the SAME key
+        must trigger the real computation only once -- the second awaits the
+        first's in-flight result instead of independently redoing the same
+        expensive work. Reproduces the real scenario from main.py: two
+        near-simultaneous uploads of the same file both pass the cache-miss
+        check before either finishes, since the real `await file.read()` I/O
+        yields the event loop in between."""
+        call_count = {"n": 0}
+
+        async def slow_compute():
+            call_count["n"] += 1
+            await asyncio.sleep(0.05)
+            return "computed-result"
+
+        async def scenario():
+            return await asyncio.gather(
+                analysis_cache.coalesced_compute("shared-key", slow_compute),
+                analysis_cache.coalesced_compute("shared-key", slow_compute),
+            )
+
+        results = asyncio.run(scenario())
+        self.assertEqual(call_count["n"], 1)
+        self.assertEqual(results, ["computed-result", "computed-result"])
+        self.assertNotIn("shared-key", analysis_cache._inflight)  # cleaned up once done
+
+    def test_coalesced_compute_different_keys_run_independently(self):
+        """Two different keys must NOT be coalesced into one computation --
+        only genuinely concurrent requests for the SAME file should share
+        work."""
+        call_count = {"n": 0}
+
+        async def compute():
+            call_count["n"] += 1
+            await asyncio.sleep(0.01)
+            return call_count["n"]
+
+        async def scenario():
+            return await asyncio.gather(
+                analysis_cache.coalesced_compute("key-a", compute),
+                analysis_cache.coalesced_compute("key-b", compute),
+            )
+
+        asyncio.run(scenario())
+        self.assertEqual(call_count["n"], 2)
+
+    def test_coalesced_compute_propagates_exceptions_to_every_waiter(self):
+        """If the leader's computation fails, every follower awaiting it
+        must see the same failure, not hang or silently get no result."""
+
+        async def failing_compute():
+            await asyncio.sleep(0.02)
+            raise ValueError("boom")
+
+        async def scenario():
+            return await asyncio.gather(
+                analysis_cache.coalesced_compute("fail-key", failing_compute),
+                analysis_cache.coalesced_compute("fail-key", failing_compute),
+                return_exceptions=True,
+            )
+
+        results = asyncio.run(scenario())
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(isinstance(r, ValueError) for r in results))
+        self.assertNotIn("fail-key", analysis_cache._inflight)  # cleaned up even on failure
+
+    def test_coalesced_compute_a_later_non_concurrent_call_recomputes(self):
+        """Once the in-flight future for a key is cleaned up, a genuinely
+        LATER (non-concurrent) call for the same key must run its own
+        compute() again -- coalescing is only for requests that overlap in
+        time, not a permanent memoization of the key."""
+        call_count = {"n": 0}
+
+        async def compute():
+            call_count["n"] += 1
+            return call_count["n"]
+
+        first = asyncio.run(analysis_cache.coalesced_compute("seq-key", compute))
+        second = asyncio.run(analysis_cache.coalesced_compute("seq-key", compute))
+        self.assertEqual((first, second), (1, 2))
+        self.assertEqual(call_count["n"], 2)
 
 
 if __name__ == "__main__":

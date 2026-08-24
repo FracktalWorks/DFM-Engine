@@ -23,17 +23,32 @@ restart or hitting MAX_CACHE_ENTRIES just means the next request re-does the
 full analysis, same as before this existed. Bounded size + TTL + the
 existing per-IP rate limit (rate_limit.py, 10 req/min) together keep memory
 use and cache-poisoning-by-upload-spam in check.
+
+Stampede protection (coalesced_compute): the cache-miss check in main.py
+(analysis_cache.get()) and the eventual analysis_cache.put() are separated
+by real `await` points (uploading/hashing the file, then the analysis
+itself) -- the event loop yields in between, so two near-simultaneous
+uploads of the SAME file both see a cache miss and would otherwise both pay
+the full analysis cost independently, with the second one's work wasted the
+moment the first finishes. coalesced_compute() closes that gap: whichever
+request gets there first becomes the "leader" and actually computes (then
+writes to the real cache as before); any other concurrent request for the
+same key awaits the leader's in-flight asyncio.Future instead of starting
+its own duplicate work.
 """
 
+import asyncio
 import hashlib
 import time
 from dataclasses import dataclass
 from threading import Lock
-from typing import Optional
+from typing import Awaitable, Callable, Optional, TypeVar
 
 import trimesh
 
 from models import AutoOrientResult, CavityResult, MeshIntegrityResult, SharpCornerResult
+
+T = TypeVar("T")
 
 CACHE_TTL_SECONDS = 15 * 60  # long enough to try several materials in one sitting
 MAX_CACHE_ENTRIES = 50  # bound memory on this public, anonymous-upload service
@@ -96,3 +111,53 @@ def set_auto_orient(key: str, result: AutoOrientResult) -> None:
         entry = _cache.get(key)
         if entry is not None:
             entry.auto_orient = result
+
+
+# ── Stampede protection ─────────────────────────────────────────────────
+# One in-flight asyncio.Future per cache key currently being computed by
+# some request's "leader" -- a plain dict/Lock (not asyncio.Lock) is fine
+# here since the critical section is a couple of dict operations, never an
+# `await`.
+_inflight: dict[str, "asyncio.Future"] = {}
+_inflight_lock = Lock()
+
+
+async def coalesced_compute(key: str, compute: Callable[[], Awaitable[T]]) -> T:
+    """Ensure at most one concurrent computation runs per cache key.
+
+    `compute` should perform the real (expensive) analysis and write its own
+    result to the cache via put(), exactly as callers already do -- this
+    function doesn't touch the real cache itself, it only makes sure a
+    second concurrent request for the same key awaits the first's result
+    instead of redundantly starting the same work. If another request
+    already finished and wrote to the real cache while this one was
+    deciding whether to become the leader, `compute` is expected to notice
+    that itself (main.py's compute closure re-checks get() first) -- this
+    function's only job is coalescing concurrent *in-flight* work, not
+    re-implementing cache-hit detection.
+    """
+    loop = asyncio.get_running_loop()
+    with _inflight_lock:
+        future = _inflight.get(key)
+        is_leader = future is None
+        if is_leader:
+            future = loop.create_future()
+            _inflight[key] = future
+
+    if not is_leader:
+        return await future
+
+    try:
+        result = await compute()
+    except BaseException as exc:
+        if not future.done():
+            future.set_exception(exc)
+        raise
+    else:
+        if not future.done():
+            future.set_result(result)
+        return result
+    finally:
+        with _inflight_lock:
+            if _inflight.get(key) is future:
+                del _inflight[key]
