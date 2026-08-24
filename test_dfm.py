@@ -931,8 +931,8 @@ class TestAnalysisCache(unittest.TestCase):
     with only a different materialKey must reuse the parsed mesh and every
     material-independent check result (mesh integrity, cavity, sharp
     corners, auto-orient) instead of redoing them -- see analysis_cache.py's
-    docstring for why (auto-orient's slicer-service calls are the expensive
-    part this is meant to skip)."""
+    docstring for why (auto-orient's candidate search -- geometry-only, no
+    network calls -- is the expensive part this is meant to skip)."""
 
     def setUp(self):
         # Each test gets a clean slate -- these are process-global caches.

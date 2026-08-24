@@ -56,14 +56,20 @@ materials" flow — it reuses the parsed mesh plus every material-INDEPENDENT
 result (mesh integrity, cavity, sharp corners, auto-orient) instead of
 redoing them, and only recomputes the threshold-dependent checks (overhang,
 thin wall, support risk, warping) fresh. This matters most for auto-orient,
-which is the one part of `/analyze` that makes real network calls to
-slicer-service — without the cache, every material toggle re-ran up to 5
-real CuraEngine slices just to re-derive numbers that don't depend on the
-material at all. Deliberately in-process (TTL 15min, capped at 50 entries,
-oldest evicted first) rather than Redis/a DB — apps/dfm stays stateless/
-DB-less by design (§1); this is a soft, best-effort cache, not a durable
-store, and a restart or eviction just means the next request falls back to
-doing the full analysis, same as before this existed.
+which is by far the most expensive part of `/analyze` — geometry-only (see
+§3.9 and `checks/orientation.py`'s own docstring: this service deliberately
+makes NO network calls to slicer-service or anywhere else, unlike the
+live-quoting-flow version of auto-orient), but it evaluates up to ~43
+candidate rotations, each doing real ray-casting work — without the cache,
+every material toggle re-ran that entire candidate search just to re-derive
+numbers that don't depend on the material at all. Deliberately in-process
+(TTL 15min, capped at 50 entries, oldest evicted first) rather than Redis/a
+DB — apps/dfm stays stateless/DB-less by design (§1); this is a soft,
+best-effort cache, not a durable store, and a restart or eviction just
+means the next request falls back to doing the full analysis, same as
+before this existed. Stampede protection (`coalesced_compute` — see the
+module's own docstring) additionally ensures two near-simultaneous uploads
+of the same file don't both independently pay for a cache miss.
 
 ## 3. The checks, in detail
 

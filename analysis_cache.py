@@ -5,16 +5,21 @@ A common UX flow (both the public /dfm-check tool and, indirectly, the
 customer portal) is: upload a file once, then toggle through several
 materials to see how the score changes. Every one of those toggles was
 re-running the ENTIRE analysis -- re-parsing the STL and, worst of all,
-re-running auto-orient's slicer-service calls (real CuraEngine slices over
-the network) -- even though only the material-dependent THRESHOLDS changed,
-not the mesh itself.
+re-running auto-orient's full candidate search (up to ~43 rotations, each
+doing real ray-casting work) -- even though only the material-dependent
+THRESHOLDS changed, not the mesh itself. NOTE: auto-orient here is
+geometry-only and makes no network calls at all (see
+checks/orientation.py's own docstring and HOW_IT_WORKS.md §3.9) -- an
+earlier version of this docstring incorrectly claimed it called out to
+slicer-service; that's true of the live-quoting-flow's version of
+auto-orient, not this one.
 
 This is an in-memory, TTL + size-bounded cache keyed by the uploaded file's
 SHA-256 hash. On a cache hit, /analyze in main.py reuses the parsed mesh and
 the material-INDEPENDENT check results (mesh integrity, cavity, sharp
 corners, auto-orient) and only recomputes the threshold-dependent checks
 (overhang, wall thickness, support risk, warping) fresh -- cheap in-process
-vector ops with zero network calls, unlike auto-orient.
+vector ops, unlike auto-orient's candidate search.
 
 Deliberately in-process (not Redis/a DB) -- apps/dfm is intentionally
 stateless/DB-less (see HOW_IT_WORKS.md — it serves anonymous public

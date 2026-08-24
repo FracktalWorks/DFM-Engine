@@ -120,7 +120,8 @@ async def analyze_full(
     try:
         # Same file re-analyzed with only a different materialKey (the common
         # "toggle through materials" flow) skips STL re-parsing and, most
-        # importantly, auto-orient's slicer-service network calls -- see
+        # importantly, auto-orient's expensive candidate search (geometry-only,
+        # no network calls -- see checks/orientation.py) -- see
         # analysis_cache.py. Only the threshold-dependent checks below get
         # recomputed fresh every time.
         cached = analysis_cache.get(cache_key)

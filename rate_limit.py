@@ -3,17 +3,24 @@ Simple in-memory per-IP rate limiter.
 ================================================================================
 This is a public, unauthenticated, anonymous-upload service — needs *some*
 abuse protection before it's linked anywhere. Deliberately not Redis-backed:
-this service stays infra-light (numReplicas: 1 in railway.json), so an
-in-process sliding window is sufficient today. If this ever runs multiple
-replicas, the limit becomes per-replica rather than global — worth revisiting
-then, not before.
+this in-process sliding window only gives a correct, GLOBAL limit as long as
+this service runs a single replica/process. That assumption used to be
+pinned in code (`numReplicas: 1` in this repo's old railway.json), but that
+file was removed when the deploy target moved from Railway to Render (see
+the parent fracktal-ops repo's docs/RENDER-DEPLOY.md) — there is currently
+NO version-controlled, checkable guarantee of single-replica-ness here.
+Whoever owns the actual Render service config is the source of truth for
+whether this assumption still holds; if this ever runs multiple
+replicas/instances, the limit becomes per-replica rather than global (an
+attacker could get MAX_REQUESTS_PER_WINDOW per replica, not overall) —
+worth revisiting then, or moving to a shared store, not before.
 
 Since apps/backend now calls this service as the live DFM engine for every
 real customer/internal upload (DFM Checker Phase 2 consolidation), that
 traffic needs to bypass the per-IP limit — otherwise every real upload shares
 apps/backend's one server IP and the whole company trips the anonymous-abuse
 limit after ~10 uploads/minute. Trusted callers send a shared-secret header
-instead of relying on IP allowlisting (Railway's outbound IPs for
+instead of relying on IP allowlisting (the deploy platform's outbound IPs for
 service-to-service calls aren't stable enough to allowlist reliably across
 local/staging/prod).
 """
