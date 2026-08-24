@@ -30,6 +30,7 @@ from typing import Optional
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from checks.mesh_integrity import check_mesh_integrity
 from checks.wall_thickness import check_thin_walls
@@ -130,10 +131,10 @@ async def analyze_full(
             sharp_corners = cached.sharp_corners
             orient_result = cached.auto_orient
             if autoOrient and orient_result is None:
-                orient_result = auto_orient(mesh, overhangThreshold)
+                orient_result = await run_in_threadpool(auto_orient, mesh, overhangThreshold)
                 analysis_cache.set_auto_orient(cache_key, orient_result)
         else:
-            mesh_integrity, mesh = check_mesh_integrity(temp_path)
+            mesh_integrity, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
             if mesh is None:
                 score, checks, recommendations = build_report_summary(
                     mesh_integrity, None, None, None, None, None, None, None, thinWallLimit  # type: ignore[arg-type]
@@ -145,19 +146,21 @@ async def analyze_full(
                     warping_risk=_empty_warping_risk(warpSafeArea), sharp_corners=_empty_sharp_corners(),
                     build_volume=None, auto_orient=None, recommendations=recommendations,
                 )
-            cavity = check_cavities(mesh)
-            sharp_corners = check_sharp_corners(mesh)
-            orient_result = auto_orient(mesh, overhangThreshold) if autoOrient else None
+            cavity = await run_in_threadpool(check_cavities, mesh)
+            sharp_corners = await run_in_threadpool(check_sharp_corners, mesh)
+            orient_result = await run_in_threadpool(auto_orient, mesh, overhangThreshold) if autoOrient else None
             analysis_cache.put(cache_key, mesh, mesh_integrity, cavity, sharp_corners, orient_result)
 
-        overhang = analyze_overhangs(mesh, overhangThreshold)
-        thin_wall = check_thin_walls(mesh, thinWallLimit, thinWallSamples)
-        support_risk = check_support_risk(mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan)
-        warping_risk = check_warping_risk(mesh, warp_safe_area_mm2=warpSafeArea)
+        overhang = await run_in_threadpool(analyze_overhangs, mesh, overhangThreshold)
+        thin_wall = await run_in_threadpool(check_thin_walls, mesh, thinWallLimit, thinWallSamples)
+        support_risk = await run_in_threadpool(
+            check_support_risk, mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan
+        )
+        warping_risk = await run_in_threadpool(check_warping_risk, mesh, warp_safe_area_mm2=warpSafeArea)
 
         build_volume = None
         if bedX and bedY and bedZ:
-            build_volume = check_build_volume(mesh, bedX, bedY, bedZ)
+            build_volume = await run_in_threadpool(check_build_volume, mesh, bedX, bedY, bedZ)
 
         score, checks, recommendations = build_report_summary(
             mesh_integrity, overhang, thin_wall, cavity, support_risk, warping_risk, sharp_corners,
@@ -232,10 +235,10 @@ def _empty_warping_risk(warp_safe_area_mm2: float):
 async def endpoint_overhang(file: UploadFile = File(...), threshold: float = Form(45.0)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return analyze_overhangs(mesh, threshold)
+        return await run_in_threadpool(analyze_overhangs, mesh, threshold)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -245,10 +248,10 @@ async def endpoint_overhang(file: UploadFile = File(...), threshold: float = For
 async def endpoint_thin_walls(file: UploadFile = File(...), limit: float = Form(0.4), samples: int = Form(1000)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return check_thin_walls(mesh, limit, samples)
+        return await run_in_threadpool(check_thin_walls, mesh, limit, samples)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -258,7 +261,7 @@ async def endpoint_thin_walls(file: UploadFile = File(...), limit: float = Form(
 async def endpoint_manifold(file: UploadFile = File(...)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        result, _ = check_mesh_integrity(temp_path)
+        result, _ = await run_in_threadpool(check_mesh_integrity, temp_path)
         return result
     finally:
         if os.path.exists(temp_path):
@@ -269,10 +272,10 @@ async def endpoint_manifold(file: UploadFile = File(...)):
 async def endpoint_cavity(file: UploadFile = File(...)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return check_cavities(mesh)
+        return await run_in_threadpool(check_cavities, mesh)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -286,10 +289,12 @@ async def endpoint_support_risk(
 ):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return check_support_risk(mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan)
+        return await run_in_threadpool(
+            check_support_risk, mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan
+        )
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -299,10 +304,10 @@ async def endpoint_support_risk(
 async def endpoint_warping_risk(file: UploadFile = File(...), warpSafeArea: float = Form(5000.0)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return check_warping_risk(mesh, warp_safe_area_mm2=warpSafeArea)
+        return await run_in_threadpool(check_warping_risk, mesh, warp_safe_area_mm2=warpSafeArea)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -312,10 +317,10 @@ async def endpoint_warping_risk(file: UploadFile = File(...), warpSafeArea: floa
 async def endpoint_sharp_corners(file: UploadFile = File(...)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return check_sharp_corners(mesh)
+        return await run_in_threadpool(check_sharp_corners, mesh)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -327,10 +332,10 @@ async def endpoint_build_volume(
 ):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return check_build_volume(mesh, bedX, bedY, bedZ)
+        return await run_in_threadpool(check_build_volume, mesh, bedX, bedY, bedZ)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -340,10 +345,10 @@ async def endpoint_build_volume(
 async def endpoint_auto_orient(file: UploadFile = File(...), threshold: float = Form(45.0)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
-        _, mesh = check_mesh_integrity(temp_path)
+        _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)
         if mesh is None:
             raise HTTPException(status_code=400, detail="Invalid or unparseable STL file.")
-        return auto_orient(mesh, threshold)
+        return await run_in_threadpool(auto_orient, mesh, threshold)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
