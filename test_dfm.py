@@ -25,7 +25,7 @@ from checks.orientation import auto_orient
 from scoring import build_report_summary
 from material_thresholds import resolve_thresholds, DEFAULT_MIN_WALL_THICKNESS_MM, DEFAULT_MAX_OVERHANG_ANGLE_DEG
 import analysis_cache
-from models import MeshIntegrityResult, OverhangResult, ThinWallResult, CavityResult, SupportRiskResult, WarpingRiskResult, SharpCornerResult, TrappedOverhang
+from models import MeshIntegrityResult, OverhangResult, ThinWallResult, CavityResult, SupportRiskResult, WarpingRiskResult, SharpCornerResult, TrappedOverhang, TrappedCavity
 
 
 def _write_stl(mesh: trimesh.Trimesh) -> str:
@@ -800,6 +800,68 @@ class TestScoring(unittest.TestCase):
         self.assertGreater(score_low_ratio, score_high_ratio)
         self.assertGreaterEqual(score_low_ratio, 90)  # 0.5% trapped shouldn't meaningfully hurt
         self.assertLessEqual(score_high_ratio, 75)  # 50% trapped is a real, heavy penalty
+
+    def test_trapped_cavity_severity_is_proportional_not_raw_count(self):
+        """Proof of the same raw-count bug class already fixed for Mesh
+        Integrity and Trapped Overhang (see the test above), but missed for
+        Trapped Cavities: the old formula
+        (min(1.0, 0.4 + 0.1*(cavity_count-1))) cost 16 of Structural's 40
+        points for a SINGLE cavity regardless of its volume relative to the
+        part, and saturated the whole 40-point category at just 7 cavities.
+        A large, otherwise-sound part with a handful of small deliberate/
+        incidental sealed voids must NOT score anywhere near as badly as a
+        badly broken part where the trapped volume is a real fraction of the
+        part's own volume."""
+        _, thin_wall, _, warping_risk, sharp_corners = self._clean_supporting_results()
+        overhang = OverhangResult(
+            overhang_percentage=0.0, total_surface_area_mm2=1000.0, overhang_surface_area_mm2=0.0,
+            threshold_angle_deg=45.0, total_face_count=1000, overhang_face_count=0,
+        )
+        support_risk = SupportRiskResult(has_bridge_risk=False, has_trapped_overhang=False)
+
+        def _score_with(part_volume_mm3, cavity_count, total_trapped_volume_mm3):
+            mesh_integrity = MeshIntegrityResult(
+                is_valid_format=True, is_watertight=True, is_manifold=True, has_inverted_normals=False,
+                has_volume=True, hole_count=0, degenerate_face_count=0,
+                volume_mm3=part_volume_mm3, triangle_count=1000,
+            )
+            cavities = [
+                TrappedCavity(volume_mm3=total_trapped_volume_mm3 / cavity_count, centroid=[0.0, 0.0, float(i)])
+                for i in range(cavity_count)
+            ]
+            cavity = CavityResult(
+                has_trapped_cavity=True, cavity_count=cavity_count,
+                total_trapped_volume_mm3=total_trapped_volume_mm3, cavities=cavities,
+            )
+            score, _, _ = build_report_summary(
+                mesh_integrity, overhang, thin_wall, cavity, support_risk, warping_risk, sharp_corners, None, 0.4
+            )
+            return score
+
+        # A large part (1,000,000mm3) with 5 small sealed voids totaling
+        # 500mm3 (0.05% of its own volume) is a minor, real defect.
+        score_large_sound_part = _score_with(
+            part_volume_mm3=1_000_000.0, cavity_count=5, total_trapped_volume_mm3=500.0
+        )
+        # Same cavity_count, but trapped volume is 30% of the part's own
+        # volume -- a genuinely badly broken part.
+        score_badly_broken_part = _score_with(
+            part_volume_mm3=1_000_000.0, cavity_count=5, total_trapped_volume_mm3=300_000.0
+        )
+        self.assertGreater(score_large_sound_part, score_badly_broken_part)
+        self.assertGreaterEqual(score_large_sound_part, 90)  # a tiny trapped fraction shouldn't meaningfully hurt
+        self.assertLessEqual(score_badly_broken_part, 65)  # 30% of the part's own volume trapped is a heavy penalty
+
+        # Proof it's scaled by volume ratio, not just raw cavity_count or raw
+        # trapped volume in isolation: the exact same cavity_count (5) and
+        # exact same total_trapped_volume_mm3 (500) on a much smaller part
+        # (5,000mm3 -- 10% of its own volume trapped) must score meaningfully
+        # worse than the identical numbers on the large part above, purely
+        # because the part's own volume differs.
+        score_same_cavities_small_part = _score_with(
+            part_volume_mm3=5_000.0, cavity_count=5, total_trapped_volume_mm3=500.0
+        )
+        self.assertGreater(score_large_sound_part, score_same_cavities_small_part)
 
 
 class TestMaterialThresholds(unittest.TestCase):

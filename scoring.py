@@ -161,8 +161,22 @@ def build_report_summary(
 
     # ── Trapped Cavities (fully sealed void -- a geometric soundness issue,
     # not a support-strategy one) ──
+    # Proportional to real extent, not a flat per-cavity count -- the same
+    # raw-count bug class already fixed for Mesh Integrity (boundary/non-
+    # manifold ratios above) and Trapped Overhang (trapped_ratio below): the
+    # old formula (min(1.0, 0.4 + 0.1*(cavity_count-1))) cost 16 of
+    # Structural's 40 points for a SINGLE cavity regardless of whether it was
+    # a 1mm3 pinhole void or half the part's own volume, and saturated the
+    # entire category at 7 cavities on a mesh where that might be a trivial
+    # fraction of its total volume. volume_ratio compares the true total
+    # trapped volume against the part's OWN volume (mesh_integrity.volume_mm3,
+    # already computed once for the whole mesh) -- a large sound part with a
+    # few small deliberate/incidental sealed voids now costs far less than a
+    # badly broken one where the trapped volume is a real fraction of the
+    # part.
     if cavity.has_trapped_cavity:
-        structural_severity += min(1.0, 0.4 + 0.1 * (cavity.cavity_count - 1))
+        volume_ratio = cavity.total_trapped_volume_mm3 / max(1.0, mesh_integrity.volume_mm3)
+        structural_severity += min(1.0, 0.12 + volume_ratio * 6.0)
         checks.append(CheckSummary(
             name="Trapped Cavities", verdict="fail",
             detail=f"Found: {cavity.cavity_count} fully-enclosed cavity(ies) totaling {cavity.total_trapped_volume_mm3:.0f}mm³.\n"
