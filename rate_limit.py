@@ -5,15 +5,16 @@ This is a public, unauthenticated, anonymous-upload service — needs *some*
 abuse protection before it's linked anywhere. Deliberately not Redis-backed:
 this in-process sliding window only gives a correct, GLOBAL limit as long as
 this service runs a single replica/process. That assumption used to be
-pinned in code (`numReplicas: 1` in this repo's old railway.json), but that
-file was removed when the deploy target moved from Railway to Render (see
-the parent fracktal-ops repo's docs/RENDER-DEPLOY.md) — there is currently
+pinned in code (`numReplicas: 1` in this repo's old railway.json, from when
+the deploy target was Railway, then Render) — neither of those exists
+anymore (this service now runs on GCP Cloud Run, see the parent
+fracktal-ops repo's docs/GCP-CLOUD-RUN-DEPLOY.md), and there is currently
 NO version-controlled, checkable guarantee of single-replica-ness here.
-Whoever owns the actual Render service config is the source of truth for
-whether this assumption still holds; if this ever runs multiple
-replicas/instances, the limit becomes per-replica rather than global (an
-attacker could get MAX_REQUESTS_PER_WINDOW per replica, not overall) —
-worth revisiting then, or moving to a shared store, not before.
+Cloud Run's own `--min-instances`/`--max-instances` on the `dfm` service is
+the actual source of truth today; if `--max-instances` ever goes above 1,
+this limit becomes per-instance rather than global (an attacker could get
+MAX_REQUESTS_PER_WINDOW per instance, not overall) — worth revisiting
+then, or moving to a shared store, not before.
 
 Since apps/backend now calls this service as the live DFM engine for every
 real customer/internal upload (DFM Checker Phase 2 consolidation), that

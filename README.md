@@ -39,19 +39,20 @@ rate limiting.
 
 ## Deploy
 
-Deployed to Render as its own free Web Service (Dockerfile build,
-`GET /health` healthcheck) — see `FracktalWorks/fracktal-ops`'s
-`docs/RENDER-DEPLOY.md` for the full runbook (this repo is connected
-directly as the service's source, not deployed through `fracktal-ops`).
-`.github/workflows/tests.yml` runs `test_dfm.py` on push/PR to `main`;
-it no longer auto-deploys — Render's own GitHub integration handles
-deploy-on-push once the service is connected.
+Deployed to GCP Cloud Run (build+push to Artifact Registry, `gcloud run
+deploy dfm`, `GET /health` healthcheck) — see `FracktalWorks/fracktal-ops`'s
+`docs/GCP-CLOUD-RUN-DEPLOY.md` for the full runbook (this repo's build
+context is pulled in via `fracktal-ops`'s pinned submodule SHA, not
+deployed directly from here — bump the pin in `fracktal-ops` after
+pushing here, then redeploy from there). `.github/workflows/tests.yml`
+runs `test_dfm.py` on push/PR to `main`; there is no auto-deploy-on-push
+today, a Cloud Run redeploy is a deliberate manual step.
 
 ## Consumers
 
 - `fracktal-ops/apps/backend` — server-to-server calls via
-  `DFM_SERVICE_URL` (a public Render URL — no private networking on the
-  free tier, unlike the Railway setup this replaced).
+  `DFM_SERVICE_URL` (a public Cloud Run URL — no private networking
+  configured between the two services today).
 - `fracktal-ops/apps/frontend` — the public `/dfm-check` tool calls this
   service directly from the browser via `VITE_DFM_API` (must be a public
   URL, not a private-networking hostname).
