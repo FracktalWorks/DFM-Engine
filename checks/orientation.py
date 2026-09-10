@@ -23,7 +23,14 @@ from checks.overhang import analyze_overhangs
 from models import AutoOrientResult, OrientationCandidate
 
 
-def _rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+def rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+    """Rz . Ry . Rx (rx applied first, then ry, then rz) -- shared with
+    main.py's pose-aware /analyze rotation param (see its own docstring)
+    so both callers stay bit-for-bit consistent with the same convention
+    apps/frontend's ModelViewer.tsx already matches via its 'ZYX' Euler
+    order. Public (was `_rotation_matrix`) since main.py now needs it too;
+    kept as a plain function rather than duplicating this matrix math a
+    second time for a second caller."""
     rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
 
     cx, sx = math.cos(rx), math.sin(rx)
@@ -36,6 +43,12 @@ def _rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
     Rz = np.array([[cz, -sz, 0, 0], [sz, cz, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
 
     return Rz @ Ry @ Rx
+
+
+# Backward-compat alias -- every existing internal caller in this module
+# used the underscore-prefixed name before it became a shared public
+# utility; kept so nothing else in this file needed touching.
+_rotation_matrix = rotation_matrix
 
 
 def _generate_candidate_rotations(mesh: trimesh.Trimesh) -> List[Dict[str, float]]:

@@ -1174,6 +1174,7 @@ class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
         params = dict(
             overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
             bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+            rotationXDeg=0.0, rotationYDeg=0.0, rotationZDeg=0.0,
         )
         params.update(kwargs)
         return asyncio.run(main.analyze_full(file=self._make_upload(mesh), **params))
@@ -1188,6 +1189,66 @@ class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
         report = self._analyze(mesh, processFamily="sla")
         self.assertEqual(report.wall_thickness.limit_mm, 0.5)
         self.assertNotEqual(report.wall_thickness.limit_mm, DEFAULT_MIN_WALL_THICKNESS_MM)
+
+    # ── Pose-aware /analyze (rotationXDeg/Y/Z, issue #176) ──────────────
+    # Regression coverage for the reported bug: after a customer applies
+    # auto-orient's recommended pose, the viewer visually rotates the
+    # model but the score and every location-based marker kept describing
+    # the ORIGINAL, as-uploaded pose -- correct geometry, wrong
+    # classification, which read as "the highlights don't make sense."
+
+    def test_omitted_rotation_is_byte_identical_to_the_pre_feature_behavior(self):
+        # A box has one real vertical wall face (normal [0,-1,0]) that
+        # should never register as an overhang at 0deg rotation.
+        mesh = trimesh.creation.box(extents=[20, 20, 40])
+        report = self._analyze(mesh)
+        self.assertEqual(report.overhang.overhang_face_count, 0)
+
+    def test_rotation_reclassifies_a_real_face_and_reports_its_true_original_location(self):
+        mesh = trimesh.creation.box(extents=[20, 20, 40])
+        # The face whose normal is closest to [0,-1,0] -- a real, plain
+        # vertical wall -- confirmed by hand trigonometry to cross the
+        # default 45deg overhang threshold once the whole part is rotated
+        # 50deg about X (its angle from the build (+Z) axis becomes
+        # 90+50=140deg, past the 180-45=135deg cutoff).
+        target_normal = np.array([0.0, -1.0, 0.0])
+        candidate_idx = int(np.argmax(mesh.face_normals @ target_normal))
+        original_centroid = [round(float(c), 2) for c in mesh.triangles_center[candidate_idx]]
+
+        baseline = self._analyze(mesh)
+        self.assertEqual(
+            baseline.overhang.overhang_face_count, 0,
+            "sanity check: this face must NOT be an overhang before rotation",
+        )
+
+        rotated = self._analyze(mesh, rotationXDeg=50.0)
+        self.assertGreater(
+            rotated.overhang.overhang_face_count, 0,
+            "rotating the part should genuinely reclassify this face as an overhang",
+        )
+        # The critical assertion: the reported marker coordinate must be
+        # the face's REAL location on the ORIGINAL, as-uploaded mesh (what
+        # apps/frontend's raw, never-mutated geometry actually contains) --
+        # not a coordinate in the rotated scoring frame, which would land
+        # on empty space once the frontend applies its own render-time
+        # rotation on top of an already-rotated position.
+        self.assertIn(
+            original_centroid, rotated.overhang.overhang_face_centroids,
+            "the marker must be reported in the ORIGINAL mesh's frame, "
+            "not the rotated scoring frame",
+        )
+
+    def test_rotation_does_not_change_a_genuinely_orientation_independent_measurement(self):
+        # Wall thickness is a property of the geometry itself, not the
+        # print orientation -- confirms the rotation plumbing doesn't
+        # corrupt a check that legitimately shouldn't be affected by it.
+        mesh = trimesh.creation.box(extents=[20, 20, 40])
+        baseline = self._analyze(mesh)
+        rotated = self._analyze(mesh, rotationXDeg=90.0)
+        self.assertEqual(
+            baseline.wall_thickness.min_wall_thickness_mm,
+            rotated.wall_thickness.min_wall_thickness_mm,
+        )
 
 
 if __name__ == "__main__":

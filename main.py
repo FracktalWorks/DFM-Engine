@@ -28,6 +28,7 @@ import os
 import tempfile
 from typing import Optional
 
+import numpy as np
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -40,7 +41,7 @@ from checks.sharp_corners import check_sharp_corners
 from checks.support_risk import check_support_risk
 from checks.warping import check_warping_risk
 from checks.build_volume import check_build_volume
-from checks.orientation import auto_orient
+from checks.orientation import auto_orient, rotation_matrix
 from material_thresholds import resolve_thresholds, resolve_support_thresholds
 from models import DFMReport
 from scoring import build_report_summary
@@ -99,6 +100,72 @@ def health_check():
     return {"status": "ok", "service": "dfm-checker", "version": "1.0.0"}
 
 
+# ── Pose-aware scoring (rotationXDeg/Y/Z on /analyze) ────────────────────────
+# Added 2026-09-10 (issue #176): every pose-dependent check (overhang,
+# thin-wall, support-risk/bridge/trapped-overhang, warping-risk, build-volume
+# -- exactly the five main.py already recomputes fresh on every call, never
+# cached, since the four topology-only checks above them ARE cached and are
+# genuinely orientation-independent) used to always score the as-uploaded
+# pose, with no way to ask "score this at the pose you just recommended."
+# A customer applying auto-orient's recommendation rotated the 3D viewer but
+# never re-triggered analysis, so the score and every defect marker kept
+# describing the ORIGINAL pose while the model on screen showed a different
+# one -- markers correctly placed on their real geometry, describing the
+# wrong orientation's classification.
+#
+# Implementation: rotate a COPY of the mesh for scoring (mesh identity/face
+# indices are unaffected by a rigid rotation, so nothing about caching or
+# the topology-only checks changes), then INVERSE-rotate every returned
+# [x,y,z] coordinate back into the original, as-uploaded frame before
+# returning it. That's what apps/frontend's ModelViewer.tsx already expects
+# -- raw mesh geometry never mutates there either, a single render-time
+# rotation transform is applied to a group containing the mesh AND every
+# marker together (see its own rotation-order comment) -- so a marker
+# reported in the original frame lands correctly once that same transform
+# is applied, with zero frontend rendering changes needed beyond sending
+# the rotation and re-triggering /analyze when it changes. Scalar
+# pose-relative quantities (a bridge's span_mm, a trapped overhang's
+# blocked_at_z_mm) are deliberately left describing the ROTATED pose --
+# those numbers are only meaningful for a specific orientation, unlike a
+# marker's on-screen position.
+def _pose_mesh_and_inverse(mesh, rx_deg: float, ry_deg: float, rz_deg: float):
+    """Returns (mesh_to_score, inverse_matrix_or_None). Omitted/all-zero
+    rotation (every existing caller, before this feature existed) returns
+    the original mesh unchanged and None -- byte-for-byte the old
+    behavior, no copy, no matrix work, when no rotation is requested."""
+    if not (rx_deg or ry_deg or rz_deg):
+        return mesh, None
+    matrix = rotation_matrix(rx_deg, ry_deg, rz_deg)
+    rotated = mesh.copy()
+    rotated.apply_transform(matrix)
+    return rotated, np.linalg.inv(matrix)
+
+
+def _inverse_rotate_point(point: list[float], inv_matrix) -> list[float]:
+    p = np.array([point[0], point[1], point[2], 1.0])
+    return [round(float(v), 2) for v in (inv_matrix @ p)[:3]]
+
+
+def _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_risk, inv_matrix) -> None:
+    """Mutates the four pose-dependent results in place, converting every
+    on-screen marker coordinate back into the original mesh's frame. No-op
+    when inv_matrix is None (no rotation was requested -- the results
+    already came from the original mesh untouched)."""
+    if inv_matrix is None:
+        return
+    overhang.overhang_face_centroids = [
+        _inverse_rotate_point(p, inv_matrix) for p in overhang.overhang_face_centroids
+    ]
+    for region in thin_wall.thin_regions:
+        region.location = _inverse_rotate_point(region.location, inv_matrix)
+    for bridge in support_risk.bridges:
+        bridge.location = _inverse_rotate_point(bridge.location, inv_matrix)
+    for trapped in support_risk.trapped_overhangs:
+        trapped.location = _inverse_rotate_point(trapped.location, inv_matrix)
+    if warping_risk.location:
+        warping_risk.location = _inverse_rotate_point(warping_risk.location, inv_matrix)
+
+
 @app.post("/analyze", response_model=DFMReport)
 async def analyze_full(
     file: UploadFile = File(..., description="STL file to analyze"),
@@ -117,6 +184,9 @@ async def analyze_full(
                     "materialKey match is found (Phase 1 of docs/DFM-SEQUENCING-AND-PROCESS-PLAN.md — "
                     "numbers only, every check still runs the same FDM-shaped logic regardless of process).",
     ),
+    rotationXDeg: float = Form(0.0, description="Score the pose-dependent checks (overhang/thin-wall/support-risk/warping/build-volume) as if the mesh were rotated by this many degrees first -- e.g. after the customer applies auto-orient's recommendation. Omit/0 for every axis to score the as-uploaded pose (existing behavior, unchanged)."),
+    rotationYDeg: float = Form(0.0),
+    rotationZDeg: float = Form(0.0),
 ):
     """Full DFM report — mesh integrity, overhang, wall thickness, cavity,
     bridging/trapped-overhang risk, warping risk, sharp corners, optional
@@ -189,16 +259,27 @@ async def analyze_full(
                 orient_result = await run_in_threadpool(auto_orient, mesh, overhangThreshold)
                 analysis_cache.set_auto_orient(cache_key, orient_result)
 
-        overhang = await run_in_threadpool(analyze_overhangs, mesh, overhangThreshold)
-        thin_wall = await run_in_threadpool(check_thin_walls, mesh, thinWallLimit, thinWallSamples)
+        # Score the requested pose, not always the as-uploaded one -- see
+        # the module-level comment above _pose_mesh_and_inverse for why.
+        # pose_mesh IS mesh (no copy) when rotation is 0/omitted, so this
+        # is a no-op for every caller that predates this parameter.
+        pose_mesh, inv_matrix = _pose_mesh_and_inverse(mesh, rotationXDeg, rotationYDeg, rotationZDeg)
+
+        overhang = await run_in_threadpool(analyze_overhangs, pose_mesh, overhangThreshold)
+        thin_wall = await run_in_threadpool(check_thin_walls, pose_mesh, thinWallLimit, thinWallSamples)
         support_risk = await run_in_threadpool(
-            check_support_risk, mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan
+            check_support_risk, pose_mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan
         )
-        warping_risk = await run_in_threadpool(check_warping_risk, mesh, warp_safe_area_mm2=warpSafeArea)
+        warping_risk = await run_in_threadpool(check_warping_risk, pose_mesh, warp_safe_area_mm2=warpSafeArea)
 
         build_volume = None
         if bedX and bedY and bedZ:
-            build_volume = await run_in_threadpool(check_build_volume, mesh, bedX, bedY, bedZ)
+            build_volume = await run_in_threadpool(check_build_volume, pose_mesh, bedX, bedY, bedZ)
+
+        # Bring every reported marker coordinate back into the ORIGINAL,
+        # as-uploaded frame -- the one apps/frontend's raw (never-mutated)
+        # geometry is in. No-op when inv_matrix is None.
+        _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_risk, inv_matrix)
 
         score, checks, recommendations = build_report_summary(
             mesh_integrity, overhang, thin_wall, cavity, support_risk, warping_risk, sharp_corners,
