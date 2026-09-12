@@ -32,7 +32,7 @@ def load_stl_or_none(stl_path: str) -> tuple[Optional[trimesh.Trimesh], Optional
         return None, f"Failed to parse STL file: {e}"
 
 
-def check_mesh_integrity(stl_path: str) -> tuple[MeshIntegrityResult, Optional[trimesh.Trimesh]]:
+def check_mesh_integrity(stl_path: str, rotation_matrix: Optional[np.ndarray] = None) -> tuple[MeshIntegrityResult, Optional[trimesh.Trimesh]]:
     """
     Validate the mesh for manifold integrity and common STL issues.
 
@@ -54,7 +54,12 @@ def check_mesh_integrity(stl_path: str) -> tuple[MeshIntegrityResult, Optional[t
             issues=[parse_error or "File could not be parsed."],
             hole_locations=[],
             degenerate_face_locations=[],
+            degenerate_face_indices=[],
+            non_manifold_face_indices=[],
         ), None
+
+    if rotation_matrix is not None:
+        mesh.apply_transform(rotation_matrix)
 
     issues: list[str] = []
 

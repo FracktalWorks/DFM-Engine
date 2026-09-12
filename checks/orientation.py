@@ -23,7 +23,7 @@ from checks.overhang import analyze_overhangs
 from models import AutoOrientResult, OrientationCandidate
 
 
-def _rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+def get_rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
     rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
 
     cx, sx = math.cos(rx), math.sin(rx)
@@ -200,7 +200,7 @@ def auto_orient(mesh: trimesh.Trimesh, threshold_angle_deg: float = 45.0) -> Aut
     scored: List[tuple] = []
 
     for rot in rotation_defs:
-        rot_matrix = _rotation_matrix(rot["rx"], rot["ry"], rot["rz"])
+        rot_matrix = get_rotation_matrix(rot["rx"], rot["ry"], rot["rz"])
         rotated = mesh.copy()
         rotated.apply_transform(rot_matrix)
         shift = _place_on_build_plate(rotated)

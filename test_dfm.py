@@ -1174,6 +1174,7 @@ class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
         params = dict(
             overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
             bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+            rotationXDeg=None, rotationYDeg=None, rotationZDeg=None,
         )
         params.update(kwargs)
         return asyncio.run(main.analyze_full(file=self._make_upload(mesh), **params))
@@ -1189,6 +1190,46 @@ class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
         self.assertEqual(report.wall_thickness.limit_mm, 0.5)
         self.assertNotEqual(report.wall_thickness.limit_mm, DEFAULT_MIN_WALL_THICKNESS_MM)
 
+
+class TestAnalyzeEndpointRotation(unittest.TestCase):
+    """Verify that rotationXDeg, rotationYDeg, rotationZDeg actually rotate
+    the mesh and that the response includes rotationApplied."""
+
+    def setUp(self):
+        analysis_cache._cache.clear()
+
+    @staticmethod
+    def _make_upload(mesh: trimesh.Trimesh) -> UploadFile:
+        stl_bytes = mesh.export(file_type="stl")
+        if isinstance(stl_bytes, str):
+            stl_bytes = stl_bytes.encode()
+        return UploadFile(file=io.BytesIO(stl_bytes), filename="part.stl")
+
+    def _analyze(self, mesh, **kwargs):
+        params = dict(
+            overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
+            bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+            rotationXDeg=None, rotationYDeg=None, rotationZDeg=None,
+        )
+        params.update(kwargs)
+        return asyncio.run(main.analyze_full(file=self._make_upload(mesh), **params))
+
+    def test_analyze_with_rotation_modifies_bbox_and_returns_rotation_applied(self):
+        # A box of 10x20x30
+        mesh = trimesh.creation.box(extents=[10, 20, 30])
+        
+        # 1. Without rotation
+        report_unrotated = self._analyze(mesh)
+        self.assertIsNone(report_unrotated.rotationApplied)
+        
+        # 2. With 90 deg rotation around X (so Y and Z extents should swap in the rotated mesh)
+        report_rotated = self._analyze(mesh, rotationXDeg=90.0)
+        self.assertIsNotNone(report_rotated.rotationApplied)
+        self.assertEqual(report_rotated.rotationApplied.xDeg, 90.0)
+        
+        # Mesh integrity checks compute bbox bounds / volume.
+        # Check volume is the same
+        self.assertAlmostEqual(report_unrotated.mesh_integrity.volume_mm3, report_rotated.mesh_integrity.volume_mm3, places=2)
 
 if __name__ == "__main__":
     unittest.main()

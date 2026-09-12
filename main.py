@@ -40,7 +40,7 @@ from checks.sharp_corners import check_sharp_corners
 from checks.support_risk import check_support_risk
 from checks.warping import check_warping_risk
 from checks.build_volume import check_build_volume
-from checks.orientation import auto_orient
+from checks.orientation import auto_orient, get_rotation_matrix
 from material_thresholds import resolve_thresholds, resolve_support_thresholds
 from models import DFMReport
 from scoring import build_report_summary
@@ -117,13 +117,25 @@ async def analyze_full(
                     "materialKey match is found (Phase 1 of docs/DFM-SEQUENCING-AND-PROCESS-PLAN.md — "
                     "numbers only, every check still runs the same FDM-shaped logic regardless of process).",
     ),
+    rotationXDeg: Optional[float] = Form(None),
+    rotationYDeg: Optional[float] = Form(None),
+    rotationZDeg: Optional[float] = Form(None),
 ):
     """Full DFM report — mesh integrity, overhang, wall thickness, cavity,
     bridging/trapped-overhang risk, warping risk, sharp corners, optional
     build-volume fit, optional auto-orient, and a composite score."""
     thinWallLimit, overhangThreshold = resolve_thresholds(materialKey, thinWallLimit, overhangThreshold, processFamily)
     maxBridgeSpan, warpSafeArea = resolve_support_thresholds(materialKey, process_family=processFamily)
-    temp_path, cache_key = await _save_upload_to_temp(file)
+    temp_path, original_cache_key = await _save_upload_to_temp(file)
+    
+    rx = rotationXDeg or 0.0
+    ry = rotationYDeg or 0.0
+    rz = rotationZDeg or 0.0
+    is_rotated = rx != 0.0 or ry != 0.0 or rz != 0.0
+    rotation_matrix = get_rotation_matrix(rx, ry, rz) if is_rotated else None
+    rotation_applied = {"xDeg": rx, "yDeg": ry, "zDeg": rz} if is_rotated else None
+    
+    cache_key = f"{original_cache_key}_{rx}_{ry}_{rz}"
     try:
         # Same file re-analyzed with only a different materialKey (the common
         # "toggle through materials" flow) skips STL re-parsing and, most
@@ -158,7 +170,7 @@ async def analyze_full(
                         already_cached.mesh_integrity, already_cached.mesh,
                         already_cached.cavity, already_cached.sharp_corners, already_cached.auto_orient,
                     )
-                mesh_integrity_, mesh_ = await run_in_threadpool(check_mesh_integrity, temp_path)
+                mesh_integrity_, mesh_ = await run_in_threadpool(check_mesh_integrity, temp_path, rotation_matrix)
                 if mesh_ is None:
                     return mesh_integrity_, None, None, None, None
                 cavity_ = await run_in_threadpool(check_cavities, mesh_)
@@ -180,6 +192,7 @@ async def analyze_full(
                     cavity=_empty_cavity(), support_risk=_empty_support_risk(),
                     warping_risk=_empty_warping_risk(warpSafeArea), sharp_corners=_empty_sharp_corners(),
                     build_volume=None, auto_orient=None, recommendations=recommendations,
+                    rotationApplied=rotation_applied,
                 )
             # A follower may have been handed a result computed for autoOrient=False
             # by a leader that started slightly earlier -- top up auto-orient the
@@ -216,6 +229,7 @@ async def analyze_full(
             overhang=overhang, cavity=cavity, support_risk=support_risk, warping_risk=warping_risk,
             sharp_corners=sharp_corners, build_volume=build_volume, auto_orient=orient_result,
             recommendations=recommendations,
+            rotationApplied=rotation_applied,
         )
     except HTTPException:
         raise

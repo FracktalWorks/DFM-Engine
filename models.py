@@ -257,6 +257,12 @@ class CheckSummary(BaseModel):
     detail: str
 
 
+class RotationApplied(BaseModel):
+    xDeg: float
+    yDeg: float
+    zDeg: float
+
+
 class DFMReport(BaseModel):
     """Full DFM Checker report — the /analyze response."""
     score: int = Field(..., description="Composite printability score, 0-100")
@@ -273,3 +279,4 @@ class DFMReport(BaseModel):
     )
     auto_orient: Optional[AutoOrientResult] = Field(None, description="Only present if requested")
     recommendations: List[str] = Field(default_factory=list)
+    rotationApplied: Optional[RotationApplied] = Field(None, description="The rotation applied to the mesh before analysis, if any")
