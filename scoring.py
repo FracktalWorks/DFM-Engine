@@ -423,3 +423,484 @@ def build_report_summary(
         recommendations.append("✅ Model looks great — ready for 3D printing!")
 
     return score_int, checks, recommendations
+
+
+# ── Per-process scoring ──────────────────────────────────────────────────────
+#
+# Category weights are identical to FDM's budget (sum to 100). The Support
+# Risk category (30pt) is re-assigned to the process-specific printability
+# concern for each family:
+#   SLS/MJF → Powder Escape Risk (30pt)
+#   SLA/DLP → Drain + Cupping Risk (30pt)
+# The Advisory category (10pt) drops Warping Risk for all non-FDM processes
+# (the thermal mechanism doesn't apply) — Sharp Corners still scores there.
+# All other categories (Structural 40pt, Dimensional 20pt) are unchanged.
+
+def build_powder_bed_report_summary(
+    mesh_integrity: MeshIntegrityResult,
+    overhang: OverhangResult,   # _empty_overhang sentinel — not scored, kept for schema compat
+    thin_wall: ThinWallResult,
+    cavity: CavityResult,
+    powder_escape,              # PowderEscapeResult
+    sharp_corners: Optional[SharpCornerResult],
+    build_volume: Optional[BuildVolumeResult],
+    thin_wall_limit_mm: float,
+    process_family: str = "sls",
+) -> tuple[int, List[CheckSummary], List[str]]:
+    """Scoring for SLS / MJF powder-bed processes.
+
+    Structural (40): Mesh Integrity + Trapped Cavities — same as FDM.
+    Powder Escape (30): replaces FDM's Support Risk category.
+    Dimensional (20): Wall Thickness + Build Volume — same as FDM.
+    Advisory (10): Sharp Corners only (Warping Risk not applicable).
+    """
+    from models import PowderEscapeResult  # local import to avoid circular at module level
+
+    checks: List[CheckSummary] = []
+    recommendations: List[str] = []
+
+    if not mesh_integrity.is_valid_format:
+        return 0, [CheckSummary(
+            name="Mesh Integrity", verdict="fail",
+            detail="Found: File could not be parsed as STL.\nRequired: A valid binary or ASCII STL file.",
+        )], ["⛔ CRITICAL: The uploaded file could not be read as a valid STL. Re-export and try again."]
+
+    structural_severity = 0.0
+    escape_severity = 0.0
+    dimensional_severity = 0.0
+    advisory_severity = 0.0
+
+    # ══ STRUCTURAL (40) — identical to FDM ════════════════════════════════════
+
+    if not mesh_integrity.is_manifold:
+        total_edges_estimate = max(1, mesh_integrity.triangle_count * 3 // 2)
+        boundary_ratio = mesh_integrity.boundary_edge_count / total_edges_estimate
+        non_manifold_ratio = mesh_integrity.non_manifold_edge_count / total_edges_estimate
+        degenerate_ratio = mesh_integrity.degenerate_face_count / max(1, mesh_integrity.triangle_count)
+        hole_severity = min(1.0, boundary_ratio * 8.0)
+        non_manifold_severity = min(0.6, non_manifold_ratio * 15.0)
+        winding_severity = 0.3 if mesh_integrity.has_inverted_normals else 0.0
+        degenerate_severity = min(0.3, degenerate_ratio * 10.0)
+        structural_severity += min(1.0, hole_severity + non_manifold_severity + winding_severity + degenerate_severity)
+        found_parts = []
+        if not mesh_integrity.is_watertight:
+            found_parts.append(f"{mesh_integrity.hole_count} hole(s)")
+        if mesh_integrity.non_manifold_edge_count > 0:
+            found_parts.append(f"{mesh_integrity.non_manifold_edge_count} non-manifold edge(s)")
+        if mesh_integrity.has_inverted_normals:
+            found_parts.append("inverted face normals")
+        if mesh_integrity.degenerate_face_count > 0:
+            found_parts.append(f"{mesh_integrity.degenerate_face_count} degenerate triangle(s)")
+        found_str = ", ".join(found_parts) if found_parts else "topology issues"
+        verdict = "fail" if (hole_severity + non_manifold_severity + winding_severity + degenerate_severity) > 0.5 else "warn"
+        checks.append(CheckSummary(
+            name="Mesh Integrity", verdict=verdict,
+            detail=f"Found: {found_str} (out of {mesh_integrity.triangle_count} triangles).\n"
+                   "Required: The model must be perfectly watertight (0 holes, 0 non-manifold edges).\n"
+                   "Action: Repair the model using Netfabb, MeshMixer, or your slicer's repair feature.",
+        ))
+        recommendations.append(
+            f"{'⛔' if verdict == 'fail' else '⚠️'} Mesh has {found_str}. Repair before printing."
+        )
+    else:
+        detail = "Found: Watertight, consistent winding, no degenerate faces."
+        verdict = "pass"
+        if mesh_integrity.has_inverted_normals:
+            structural_severity += 0.25
+            verdict = "warn"
+            detail = "Found: Some face normals are inverted.\nAction: Recalculate normals in your CAD software."
+            recommendations.append("⚠️ Face normals are inconsistent. Recalculate normals in your CAD software.")
+        if mesh_integrity.degenerate_face_count > 0:
+            structural_severity += 0.15
+            verdict = "warn"
+            detail = f"Found: {mesh_integrity.degenerate_face_count} degenerate (zero-area) triangle(s).\nAction: Clean up the mesh."
+            recommendations.append(f"⚠️ Found {mesh_integrity.degenerate_face_count} degenerate triangles.")
+        checks.append(CheckSummary(name="Mesh Integrity", verdict=verdict, detail=detail))
+
+    if mesh_integrity.unit_scale_warning:
+        recommendations.append(f"ℹ️ {mesh_integrity.unit_scale_warning}")
+
+    if cavity.has_trapped_cavity:
+        volume_ratio = cavity.total_trapped_volume_mm3 / max(1.0, mesh_integrity.volume_mm3)
+        structural_severity += min(1.0, 0.12 + volume_ratio * 6.0)
+        checks.append(CheckSummary(
+            name="Trapped Cavities", verdict="fail",
+            detail=f"Found: {cavity.cavity_count} fully-enclosed cavity(ies) totaling {cavity.total_trapped_volume_mm3:.0f}mm³.\n"
+                   "Required: 0 enclosed cavities — sealed voids trap unsintered powder permanently.\n"
+                   "Action: Add an escape hole or fill the cavity.",
+        ))
+        recommendations.append(
+            f"⛔ Found {cavity.cavity_count} sealed hollow section(s) ({cavity.total_trapped_volume_mm3:.0f}mm³). "
+            f"{process_family.upper()} cannot remove trapped powder — add an escape hole or fill the cavity."
+        )
+    else:
+        checks.append(CheckSummary(name="Trapped Cavities", verdict="pass", detail="Found: 0 enclosed cavities."))
+
+    # ══ POWDER ESCAPE RISK (30) ════════════════════════════════════════════════
+
+    if powder_escape is not None and powder_escape.has_escape_risk:
+        sealed = powder_escape.sealed_cavity_count
+        narrow = powder_escape.inadequate_opening_count
+        if sealed > 0:
+            escape_severity += 0.8
+        if narrow > 0:
+            escape_severity += min(0.5, 0.3 + 0.05 * (narrow - 1))
+        escape_severity = min(1.0, escape_severity)
+
+        detail_parts = []
+        if sealed > 0:
+            detail_parts.append(f"{sealed} fully sealed void(s)")
+        if narrow > 0:
+            detail_parts.append(f"{narrow} opening(s) narrower than {powder_escape.min_escape_hole_diameter_mm}mm")
+        found_str = " + ".join(detail_parts)
+
+        checks.append(CheckSummary(
+            name="Powder Escape", verdict="fail",
+            detail=f"Found: {found_str}.\n"
+                   f"Required: All internal voids must have ≥1 opening ≥{powder_escape.min_escape_hole_diameter_mm}mm diameter.\n"
+                   "Action: Add an escape hole or fill the cavity.",
+        ))
+        recommendations.append(
+            f"⛔ Unsintered powder cannot escape: {found_str}. "
+            f"Add an escape hole ≥{powder_escape.min_escape_hole_diameter_mm}mm diameter."
+        )
+    elif powder_escape is not None:
+        checks.append(CheckSummary(
+            name="Powder Escape", verdict="pass",
+            detail=f"Found: All cavities have adequate escape openings (≥{powder_escape.min_escape_hole_diameter_mm}mm).",
+        ))
+    else:
+        checks.append(CheckSummary(name="Powder Escape", verdict="pass", detail="Found: No internal cavities detected."))
+
+    # Cavity access check (narrow openings) — reuse the FDM version's scoring
+    if cavity.narrow_openings:
+        count = cavity.narrow_opening_count
+        escape_severity += min(0.4, 0.15 + 0.05 * (count - 1))
+        worst = cavity.narrow_openings[0]
+        checks.append(CheckSummary(
+            name="Cavity Access", verdict="warn",
+            detail=f"Found: {count} opening(s) too narrow for their cavity depth "
+                   f"(e.g. {worst.estimated_diameter_mm:.1f}mm wide into {worst.estimated_depth_mm:.0f}mm deep).\n"
+                   "Action: Widen the opening or add another to allow post-processing access.",
+        ))
+        recommendations.append(
+            f"⚠️ {count} narrow opening(s) found. Post-processing tools can't reach inside — widen or add another hole."
+        )
+
+    # ══ DIMENSIONAL (20) ══════════════════════════════════════════════════════
+
+    if thin_wall.has_thin_walls:
+        if thin_wall.thin_wall_percentage > 20:
+            dimensional_severity += 0.8
+            verdict = "fail"
+        elif thin_wall.thin_wall_percentage > 5:
+            dimensional_severity += 0.4
+            verdict = "warn"
+        else:
+            dimensional_severity += 0.15
+            verdict = "warn"
+        checks.append(CheckSummary(
+            name="Wall Thickness", verdict=verdict,
+            detail=f"Found: Minimum wall {thin_wall.min_wall_thickness_mm:.2f}mm "
+                   f"({thin_wall.thin_wall_percentage:.1f}% of sampled points too thin).\n"
+                   f"Limit: Minimum {thin_wall_limit_mm}mm for {process_family.upper()}.\n"
+                   "Action: Thicken walls to at least the process minimum resolution.",
+        ))
+        recommendations.append(
+            f"{'⛔' if verdict == 'fail' else '⚠️'} Thin walls found (min {thin_wall.min_wall_thickness_mm:.2f}mm). "
+            f"{process_family.upper()} minimum is {thin_wall_limit_mm}mm."
+        )
+    else:
+        checks.append(CheckSummary(
+            name="Wall Thickness", verdict="pass",
+            detail=f"Found: Minimum wall thickness {thin_wall.min_wall_thickness_mm:.2f}mm.",
+        ))
+
+    if build_volume is not None:
+        if not build_volume.fits:
+            dimensional_severity += 1.0
+            checks.append(CheckSummary(
+                name="Build Volume", verdict="fail",
+                detail=f"Found: Part dimensions {build_volume.part_dimensions_mm}mm.\n"
+                       f"Limit: Bed size {build_volume.bed_dimensions_mm}mm.\n"
+                       "Action: Scale the model, split it, or use a larger machine.",
+            ))
+            recommendations.append("⛔ Part does not fit the build volume. Split or scale the model.")
+        else:
+            checks.append(CheckSummary(
+                name="Build Volume", verdict="pass",
+                detail=f"Found: Part fits within bed size {build_volume.bed_dimensions_mm}mm.",
+            ))
+
+    # ══ ADVISORY (10) — Sharp Corners only (Warping Risk not applicable) ══════
+
+    if sharp_corners is not None and sharp_corners.has_sharp_corners:
+        if sharp_corners.sharp_corner_percentage > 15:
+            advisory_severity += 0.6
+            checks.append(CheckSummary(
+                name="Sharp Corners", verdict="warn",
+                detail=f"Found: {sharp_corners.corner_count} unfilleted internal corner(s).\n"
+                       "Action: Add fillets to reduce stress-concentration and crack-initiation risk.",
+            ))
+            recommendations.append(
+                f"⚠️ {sharp_corners.corner_count} sharp internal corner(s) — add fillets to improve part strength."
+            )
+        else:
+            advisory_severity += 0.25
+            checks.append(CheckSummary(
+                name="Sharp Corners", verdict="warn",
+                detail=f"Found: {sharp_corners.corner_count} minor unfilleted internal corner(s).\n"
+                       "Action: Consider a fillet if this part will see mechanical load.",
+            ))
+            recommendations.append(f"ℹ️ {sharp_corners.corner_count} minor sharp corner(s) found.")
+    elif sharp_corners is not None:
+        checks.append(CheckSummary(name="Sharp Corners", verdict="pass", detail="Found: No unfilleted sharp internal corners."))
+
+    # ══ Composite ══════════════════════════════════════════════════════════════
+
+    score = 100.0
+    score -= min(1.0, structural_severity) * WEIGHT_STRUCTURAL
+    score -= min(1.0, escape_severity) * WEIGHT_SUPPORT    # 30pt budget, same weight
+    score -= min(1.0, dimensional_severity) * WEIGHT_DIMENSIONAL
+    score -= min(1.0, advisory_severity) * WEIGHT_ADVISORY
+
+    score_int = max(round(score), 0)
+    if not recommendations:
+        recommendations.append(f"✅ Model looks good for {process_family.upper()} powder-bed printing!")
+    return score_int, checks, recommendations
+
+
+def build_sla_report_summary(
+    mesh_integrity: MeshIntegrityResult,
+    overhang: OverhangResult,   # _empty_overhang sentinel — not scored
+    thin_wall: ThinWallResult,
+    cavity: CavityResult,
+    drain_holes,                # DrainHoleResult
+    cupping_risk,               # CuppingRiskResult
+    sharp_corners: Optional[SharpCornerResult],
+    build_volume: Optional[BuildVolumeResult],
+    thin_wall_limit_mm: float,
+) -> tuple[int, List[CheckSummary], List[str]]:
+    """Scoring for SLA / DLP resin processes.
+
+    Structural (40): Mesh Integrity + Trapped Cavities — same as FDM.
+    Drain + Cupping (30): replaces FDM's Support Risk category.
+      - Drain Holes (R1): sealed/single-opening cavity severity.
+      - Cupping Risk (R2): build-plate-facing hollow geometry severity.
+    Dimensional (20): Wall Thickness + Build Volume — same as FDM.
+    Advisory (10): Sharp Corners only (Warping Risk not applicable).
+    """
+    checks: List[CheckSummary] = []
+    recommendations: List[str] = []
+
+    if not mesh_integrity.is_valid_format:
+        return 0, [CheckSummary(
+            name="Mesh Integrity", verdict="fail",
+            detail="Found: File could not be parsed as STL.\nRequired: A valid binary or ASCII STL file.",
+        )], ["⛔ CRITICAL: The uploaded file could not be read as a valid STL. Re-export and try again."]
+
+    structural_severity = 0.0
+    resin_risk_severity = 0.0
+    dimensional_severity = 0.0
+    advisory_severity = 0.0
+
+    # ══ STRUCTURAL (40) — identical to FDM ════════════════════════════════════
+
+    if not mesh_integrity.is_manifold:
+        total_edges_estimate = max(1, mesh_integrity.triangle_count * 3 // 2)
+        boundary_ratio = mesh_integrity.boundary_edge_count / total_edges_estimate
+        non_manifold_ratio = mesh_integrity.non_manifold_edge_count / total_edges_estimate
+        degenerate_ratio = mesh_integrity.degenerate_face_count / max(1, mesh_integrity.triangle_count)
+        hole_severity = min(1.0, boundary_ratio * 8.0)
+        non_manifold_severity = min(0.6, non_manifold_ratio * 15.0)
+        winding_severity = 0.3 if mesh_integrity.has_inverted_normals else 0.0
+        degenerate_severity = min(0.3, degenerate_ratio * 10.0)
+        structural_severity += min(1.0, hole_severity + non_manifold_severity + winding_severity + degenerate_severity)
+        found_parts = []
+        if not mesh_integrity.is_watertight:
+            found_parts.append(f"{mesh_integrity.hole_count} hole(s)")
+        if mesh_integrity.non_manifold_edge_count > 0:
+            found_parts.append(f"{mesh_integrity.non_manifold_edge_count} non-manifold edge(s)")
+        if mesh_integrity.has_inverted_normals:
+            found_parts.append("inverted face normals")
+        if mesh_integrity.degenerate_face_count > 0:
+            found_parts.append(f"{mesh_integrity.degenerate_face_count} degenerate triangle(s)")
+        found_str = ", ".join(found_parts) if found_parts else "topology issues"
+        verdict = "fail" if (hole_severity + non_manifold_severity + winding_severity + degenerate_severity) > 0.5 else "warn"
+        checks.append(CheckSummary(
+            name="Mesh Integrity", verdict=verdict,
+            detail=f"Found: {found_str} (out of {mesh_integrity.triangle_count} triangles).\n"
+                   "Required: The model must be perfectly watertight.\n"
+                   "Action: Repair the model using Netfabb, MeshMixer, or your CAD tool.",
+        ))
+        recommendations.append(
+            f"{'⛔' if verdict == 'fail' else '⚠️'} Mesh has {found_str}. Repair before printing."
+        )
+    else:
+        detail = "Found: Watertight, consistent winding, no degenerate faces."
+        verdict = "pass"
+        if mesh_integrity.has_inverted_normals:
+            structural_severity += 0.25
+            verdict = "warn"
+            detail = "Found: Some face normals are inverted.\nAction: Recalculate normals in your CAD software."
+            recommendations.append("⚠️ Face normals are inconsistent.")
+        if mesh_integrity.degenerate_face_count > 0:
+            structural_severity += 0.15
+            verdict = "warn"
+            detail = f"Found: {mesh_integrity.degenerate_face_count} degenerate triangle(s).\nAction: Clean up the mesh."
+            recommendations.append(f"⚠️ {mesh_integrity.degenerate_face_count} degenerate triangles.")
+        checks.append(CheckSummary(name="Mesh Integrity", verdict=verdict, detail=detail))
+
+    if mesh_integrity.unit_scale_warning:
+        recommendations.append(f"ℹ️ {mesh_integrity.unit_scale_warning}")
+
+    if cavity.has_trapped_cavity:
+        volume_ratio = cavity.total_trapped_volume_mm3 / max(1.0, mesh_integrity.volume_mm3)
+        structural_severity += min(1.0, 0.12 + volume_ratio * 6.0)
+        checks.append(CheckSummary(
+            name="Trapped Cavities", verdict="fail",
+            detail=f"Found: {cavity.cavity_count} sealed cavity(ies) totaling {cavity.total_trapped_volume_mm3:.0f}mm³.\n"
+                   "Required: 0 enclosed cavities without drain holes.\n"
+                   "Action: Add drain holes or fill the cavity.",
+        ))
+        recommendations.append(
+            f"⛔ {cavity.cavity_count} sealed hollow section(s) trap uncured resin ({cavity.total_trapped_volume_mm3:.0f}mm³). "
+            "Add drain + vent holes or fill the cavity."
+        )
+    else:
+        checks.append(CheckSummary(name="Trapped Cavities", verdict="pass", detail="Found: 0 enclosed cavities."))
+
+    # ══ DRAIN + CUPPING RISK (30) — replaces FDM Support Risk ═════════════════
+
+    # ── Drain Holes (R1) ──
+    if drain_holes is not None and drain_holes.has_drain_risk:
+        if drain_holes.sealed_cavity_count > 0:
+            resin_risk_severity += 0.7
+            verdict_dr = "fail"
+            detail_dr = (
+                f"Found: {drain_holes.sealed_cavity_count} sealed cavity(ies) with no drain hole.\n"
+                f"Required: ≥2 openings ≥{drain_holes.min_drain_diameter_mm}mm each (one drain, one vent).\n"
+                "Action: Add a drain hole and a vent hole to every hollow section."
+            )
+            recommendations.append(
+                f"⛔ {drain_holes.sealed_cavity_count} sealed hollow(s) with no drain — uncured resin trapped. "
+                f"Add 2 holes ≥{drain_holes.min_drain_diameter_mm}mm per cavity (one drain + one vent)."
+            )
+        else:
+            # single_opening_count > 0
+            resin_risk_severity += 0.35
+            verdict_dr = "warn"
+            detail_dr = (
+                f"Found: Cavities with only 1 adequate drain hole (≥{drain_holes.min_drain_diameter_mm}mm).\n"
+                "Required: 2 openings per cavity — one for resin out, one for air in.\n"
+                "Action: Add a second (vent) hole to allow full drainage."
+            )
+            recommendations.append(
+                "⚠️ Hollow cavities have only one drain hole — surface tension may prevent full drainage. "
+                "Add a second vent hole per cavity."
+            )
+        checks.append(CheckSummary(name="Drain Holes", verdict=verdict_dr, detail=detail_dr))
+    elif drain_holes is not None:
+        checks.append(CheckSummary(
+            name="Drain Holes", verdict="pass",
+            detail=f"Found: All cavities have adequate drain holes (≥{drain_holes.min_drain_diameter_mm}mm).",
+        ))
+    else:
+        checks.append(CheckSummary(name="Drain Holes", verdict="pass", detail="Found: No hollow cavities requiring drain holes."))
+
+    # ── Cupping Risk (R2) ──
+    if cupping_risk is not None and cupping_risk.has_cupping_risk:
+        count = cupping_risk.cupping_region_count
+        resin_risk_severity += min(0.6, 0.2 + 0.1 * (count - 1))
+        checks.append(CheckSummary(
+            name="Cupping Risk", verdict="warn",
+            detail=f"Found: {count} hollow opening(s) facing the build plate — suction against FEP film.\n"
+                   "Required: Hollow regions should not open directly toward the build plate.\n"
+                   "Action: Re-orient the part or add a relief hole in the cavity wall.",
+        ))
+        recommendations.append(
+            f"⚠️ {count} hollow geometry region(s) face the build plate — creates FEP suction that "
+            "can delaminate or rip off the print. Re-orient the part or add a relief hole."
+        )
+    elif cupping_risk is not None:
+        checks.append(CheckSummary(name="Cupping Risk", verdict="pass", detail="Found: No build-plate-facing hollow geometries."))
+
+    # ══ DIMENSIONAL (20) ══════════════════════════════════════════════════════
+
+    if thin_wall.has_thin_walls:
+        if thin_wall.thin_wall_percentage > 20:
+            dimensional_severity += 0.8
+            verdict = "fail"
+        elif thin_wall.thin_wall_percentage > 5:
+            dimensional_severity += 0.4
+            verdict = "warn"
+        else:
+            dimensional_severity += 0.15
+            verdict = "warn"
+        checks.append(CheckSummary(
+            name="Wall Thickness", verdict=verdict,
+            detail=f"Found: Minimum wall {thin_wall.min_wall_thickness_mm:.2f}mm "
+                   f"({thin_wall.thin_wall_percentage:.1f}% of sampled points too thin).\n"
+                   f"Limit: Minimum {thin_wall_limit_mm}mm for SLA.\n"
+                   "Action: Thicken walls — thin features may under-cure or crack during post-processing.",
+        ))
+        recommendations.append(
+            f"{'⛔' if verdict == 'fail' else '⚠️'} Thin walls (min {thin_wall.min_wall_thickness_mm:.2f}mm). "
+            f"SLA minimum is {thin_wall_limit_mm}mm."
+        )
+    else:
+        checks.append(CheckSummary(
+            name="Wall Thickness", verdict="pass",
+            detail=f"Found: Minimum wall thickness {thin_wall.min_wall_thickness_mm:.2f}mm.",
+        ))
+
+    if build_volume is not None:
+        if not build_volume.fits:
+            dimensional_severity += 1.0
+            checks.append(CheckSummary(
+                name="Build Volume", verdict="fail",
+                detail=f"Found: Part dimensions {build_volume.part_dimensions_mm}mm.\n"
+                       f"Limit: Bed size {build_volume.bed_dimensions_mm}mm.\n"
+                       "Action: Scale the model, split it, or use a larger machine.",
+            ))
+            recommendations.append("⛔ Part does not fit the build volume.")
+        else:
+            checks.append(CheckSummary(
+                name="Build Volume", verdict="pass",
+                detail=f"Found: Part fits within bed size {build_volume.bed_dimensions_mm}mm.",
+            ))
+
+    # ══ ADVISORY (10) — Sharp Corners only ════════════════════════════════════
+
+    if sharp_corners is not None and sharp_corners.has_sharp_corners:
+        if sharp_corners.sharp_corner_percentage > 15:
+            advisory_severity += 0.6
+            checks.append(CheckSummary(
+                name="Sharp Corners", verdict="warn",
+                detail=f"Found: {sharp_corners.corner_count} unfilleted internal corner(s).\n"
+                       "Action: Add fillets to reduce stress-concentration and crack-initiation risk.",
+            ))
+            recommendations.append(f"⚠️ {sharp_corners.corner_count} sharp internal corner(s) — add fillets.")
+        else:
+            advisory_severity += 0.25
+            checks.append(CheckSummary(
+                name="Sharp Corners", verdict="warn",
+                detail=f"Found: {sharp_corners.corner_count} minor unfilleted internal corner(s).",
+            ))
+            recommendations.append(f"ℹ️ {sharp_corners.corner_count} minor sharp corner(s).")
+    elif sharp_corners is not None:
+        checks.append(CheckSummary(name="Sharp Corners", verdict="pass", detail="Found: No unfilleted sharp internal corners."))
+
+    # ══ Composite ══════════════════════════════════════════════════════════════
+
+    score = 100.0
+    score -= min(1.0, structural_severity) * WEIGHT_STRUCTURAL
+    score -= min(1.0, resin_risk_severity) * WEIGHT_SUPPORT
+    score -= min(1.0, dimensional_severity) * WEIGHT_DIMENSIONAL
+    score -= min(1.0, advisory_severity) * WEIGHT_ADVISORY
+
+    score_int = max(round(score), 0)
+    if not recommendations:
+        recommendations.append("✅ Model looks good for SLA resin printing!")
+    return score_int, checks, recommendations
+

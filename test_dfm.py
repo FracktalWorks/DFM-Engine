@@ -1251,5 +1251,271 @@ class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
         )
 
 
+# ── Multi-Process Routing Tests ───────────────────────────────────────────────
+# Verifies the process-family routing gate added to main.py and the new check
+# functions in checks_powder_bed.py and checks_sla.py. Tests operate on the
+# direct check / scoring function interfaces to stay fast and unit-level.
+# Acceptance criteria from the implementation plan:
+#   - SLS/MJF: "Overhang", "Bridge Span", "Trapped Overhang", "Warping Risk"
+#     must NOT appear in checks[].
+#   - SLS/MJF: "Powder Escape" check must appear.
+#   - SLA: "Drain Holes" and "Cupping Risk" must appear; same FDM-specific
+#     names must not appear.
+#   - FDM: behavior unchanged; per-process fields are None.
+
+from checks.checks_powder_bed import check_powder_escape
+from checks.checks_sla import check_drain_holes, check_cupping_risk
+from scoring import build_powder_bed_report_summary, build_sla_report_summary
+
+
+class TestPowderBedDFM(unittest.TestCase):
+    """Unit tests for SLS / MJF powder-bed DFM checks."""
+
+    def test_check_powder_escape_solid_box_has_no_escape_risk(self):
+        """A simple solid box has no internal cavities — should pass."""
+        from checks.cavity import check_cavities
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        cavity_result = check_cavities(mesh)
+        result = check_powder_escape(mesh, cavity_result)
+        self.assertFalse(result.has_escape_risk)
+        self.assertEqual(result.sealed_cavity_count, 0)
+        self.assertEqual(result.inadequate_opening_count, 0)
+
+    def test_check_powder_escape_returns_correct_escape_hole_threshold(self):
+        """Default escape diameter threshold must match seed_config.py's seeded value."""
+        from checks.cavity import check_cavities
+        from checks.checks_powder_bed import DEFAULT_ESCAPE_HOLE_MIN_MM
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        cavity_result = check_cavities(mesh)
+        result = check_powder_escape(mesh, cavity_result)
+        self.assertEqual(result.min_escape_hole_diameter_mm, DEFAULT_ESCAPE_HOLE_MIN_MM)
+        self.assertEqual(DEFAULT_ESCAPE_HOLE_MIN_MM, 3.0)
+
+    def test_scoring_sls_checks_list_has_no_fdm_specific_entries(self):
+        """build_powder_bed_report_summary must not include Overhang, Bridge Span,
+        Trapped Overhang, or Warping Risk in its checks[] list for any SLS part."""
+        from checks.mesh_integrity import check_mesh_integrity
+        from checks.wall_thickness import check_thin_walls
+        from checks.cavity import check_cavities
+        from checks.sharp_corners import check_sharp_corners
+
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        path = _write_stl(mesh)
+        try:
+            mesh_integrity, loaded = check_mesh_integrity(path)
+        finally:
+            os.remove(path)
+
+        thin_wall = check_thin_walls(loaded, limit_mm=0.7)
+        cavity = check_cavities(loaded)
+        sharp_corners = check_sharp_corners(loaded)
+        powder_escape = check_powder_escape(loaded, cavity)
+
+        _, checks, _ = build_powder_bed_report_summary(
+            mesh_integrity, main._empty_overhang(45.0), thin_wall, cavity, powder_escape,
+            sharp_corners, None, 0.7, process_family="sls",
+        )
+
+        check_names = {c.name for c in checks}
+        self.assertNotIn("Overhang", check_names)
+        self.assertNotIn("Bridge Span", check_names)
+        self.assertNotIn("Trapped Overhang", check_names)
+        self.assertNotIn("Warping Risk", check_names)
+        self.assertIn("Powder Escape", check_names)
+        self.assertIn("Wall Thickness", check_names)
+        self.assertIn("Mesh Integrity", check_names)
+
+    def test_scoring_mjf_uses_same_powder_bed_function(self):
+        """MJF shares the same scoring path — process_family param is forwarded."""
+        from checks.mesh_integrity import check_mesh_integrity
+        from checks.wall_thickness import check_thin_walls
+        from checks.cavity import check_cavities
+        from checks.sharp_corners import check_sharp_corners
+
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        path = _write_stl(mesh)
+        try:
+            mesh_integrity, loaded = check_mesh_integrity(path)
+        finally:
+            os.remove(path)
+
+        thin_wall = check_thin_walls(loaded, limit_mm=0.7)
+        cavity = check_cavities(loaded)
+        sharp_corners = check_sharp_corners(loaded)
+        powder_escape = check_powder_escape(loaded, cavity)
+
+        _, checks, recs = build_powder_bed_report_summary(
+            mesh_integrity, main._empty_overhang(45.0), thin_wall, cavity, powder_escape,
+            sharp_corners, None, 0.7, process_family="mjf",
+        )
+        check_names = {c.name for c in checks}
+        self.assertIn("Powder Escape", check_names)
+        self.assertNotIn("Warping Risk", check_names)
+        # process_family="mjf" should appear in the success recommendation
+        self.assertTrue(any("MJF" in r for r in recs))
+
+
+class TestSLADFM(unittest.TestCase):
+    """Unit tests for SLA resin DFM checks."""
+
+    def test_check_drain_holes_solid_box_passes(self):
+        """A solid box has no hollow interior — no drain risk."""
+        from checks.cavity import check_cavities
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        cavity_result = check_cavities(mesh)
+        result = check_drain_holes(mesh, cavity_result)
+        self.assertFalse(result.has_drain_risk)
+        self.assertEqual(result.sealed_cavity_count, 0)
+        self.assertEqual(result.single_opening_count, 0)
+
+    def test_check_drain_holes_returns_correct_min_diameter(self):
+        """Default drain min diameter must be the placeholder value from checks_sla.py."""
+        from checks.cavity import check_cavities
+        from checks.checks_sla import DEFAULT_DRAIN_MIN_MM
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        cavity_result = check_cavities(mesh)
+        result = check_drain_holes(mesh, cavity_result)
+        self.assertEqual(result.min_drain_diameter_mm, DEFAULT_DRAIN_MIN_MM)
+        self.assertEqual(DEFAULT_DRAIN_MIN_MM, 4.0)
+
+    def test_check_cupping_risk_solid_box_has_no_cupping(self):
+        """A solid box has no boundary-loop openings — cupping risk must be false."""
+        from checks.cavity import check_cavities
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        cavity_result = check_cavities(mesh)
+        result = check_cupping_risk(mesh, cavity_result)
+        self.assertFalse(result.has_cupping_risk)
+        self.assertEqual(result.cupping_region_count, 0)
+
+    def test_scoring_sla_report_has_drain_and_cupping_not_fdm_checks(self):
+        """build_sla_report_summary must include Drain Holes and Cupping Risk
+        but not FDM-specific check names."""
+        from checks.mesh_integrity import check_mesh_integrity
+        from checks.wall_thickness import check_thin_walls
+        from checks.cavity import check_cavities
+        from checks.sharp_corners import check_sharp_corners
+
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        path = _write_stl(mesh)
+        try:
+            mesh_integrity, loaded = check_mesh_integrity(path)
+        finally:
+            os.remove(path)
+
+        thin_wall = check_thin_walls(loaded, limit_mm=0.5)
+        cavity = check_cavities(loaded)
+        sharp_corners = check_sharp_corners(loaded)
+        drain_result = check_drain_holes(loaded, cavity)
+        cupping_result = check_cupping_risk(loaded, cavity)
+
+        _, checks, _ = build_sla_report_summary(
+            mesh_integrity, main._empty_overhang(30.0), thin_wall, cavity,
+            drain_result, cupping_result, sharp_corners, None, 0.5,
+        )
+        check_names = {c.name for c in checks}
+        self.assertNotIn("Overhang", check_names)
+        self.assertNotIn("Bridge Span", check_names)
+        self.assertNotIn("Trapped Overhang", check_names)
+        self.assertNotIn("Warping Risk", check_names)
+        self.assertIn("Drain Holes", check_names)
+        self.assertIn("Cupping Risk", check_names)
+        self.assertIn("Wall Thickness", check_names)
+
+
+class TestFDMUnchanged(unittest.TestCase):
+    """Regression: FDM code path must be unaffected by process-routing additions.
+    Verifies that FDM reports still include FDM-specific checks, and that the new
+    per-process fields default to None for FDM reports."""
+
+    def test_fdm_report_includes_overhang_and_warping_risk(self):
+        """FDM reports must still include Overhang and Warping Risk checks."""
+        from checks.mesh_integrity import check_mesh_integrity
+        from checks.wall_thickness import check_thin_walls
+        from checks.cavity import check_cavities
+        from checks.sharp_corners import check_sharp_corners
+        from checks.support_risk import check_support_risk
+        from checks.warping import check_warping_risk
+
+        mesh = trimesh.creation.box(extents=[20, 20, 20])
+        path = _write_stl(mesh)
+        try:
+            mesh_integrity, loaded = check_mesh_integrity(path)
+        finally:
+            os.remove(path)
+
+        thin_wall = check_thin_walls(loaded, limit_mm=2.0)
+        cavity = check_cavities(loaded)
+        sharp_corners = check_sharp_corners(loaded)
+        overhang = analyze_overhangs(loaded, threshold_angle_deg=45.0)
+        support_risk = check_support_risk(loaded)
+        warping_risk = check_warping_risk(loaded)
+
+        _, checks, _ = build_report_summary(
+            mesh_integrity, overhang, thin_wall, cavity, support_risk, warping_risk,
+            sharp_corners, None, 2.0,
+        )
+        check_names = {c.name for c in checks}
+        self.assertIn("Overhang", check_names)
+        self.assertIn("Warping Risk", check_names)
+        self.assertNotIn("Powder Escape", check_names)
+        self.assertNotIn("Drain Holes", check_names)
+        self.assertNotIn("Cupping Risk", check_names)
+
+    def test_dfm_report_model_per_process_fields_default_to_none(self):
+        """Per-process fields (powder_escape, drain_holes, cupping_risk) must
+        default to None when not supplied — backward-compatible for FDM callers."""
+        from models import DFMReport, MeshIntegrityResult, ThinWallResult, OverhangResult
+        from models import CavityResult, SupportRiskResult, WarpingRiskResult, SharpCornerResult
+        # Build a minimal DFMReport without supplying any per-process fields.
+        # If the model defaults are correct, no ValidationError will be raised.
+        report = DFMReport(
+            score=100,
+            checks=[],
+            mesh_integrity=MeshIntegrityResult(
+                is_valid_format=True, is_watertight=True, is_manifold=True,
+                has_inverted_normals=False, has_volume=True, hole_count=0,
+                non_manifold_edge_count=0, degenerate_face_count=0,
+                boundary_edge_count=0, volume_mm3=8000.0, triangle_count=12,
+                issues=[], hole_locations=[], degenerate_face_locations=[],
+                unit_scale_warning=None, degenerate_face_indices=[],
+                non_manifold_face_indices=[],
+            ),
+            wall_thickness=ThinWallResult(
+                has_thin_walls=False, min_wall_thickness_mm=5.0, thin_wall_percentage=0.0,
+                limit_mm=2.0, thin_regions=[], thin_face_indices=[],
+            ),
+            overhang=OverhangResult(
+                overhang_percentage=0.0, threshold_angle_deg=45.0,
+                overhang_face_centroids=[], overhang_face_indices=[], overhang_face_count=0,
+            ),
+            cavity=CavityResult(
+                has_trapped_cavity=False, cavity_count=0, total_trapped_volume_mm3=0.0,
+                cavities=[], narrow_openings=[], narrow_opening_count=0,
+                narrow_opening_face_indices=[],
+            ),
+            support_risk=SupportRiskResult(
+                has_bridge_risk=False, has_trapped_overhang=False, bridge_count=0,
+                trapped_overhang_count=0, bridges=[], trapped_overhangs=[],
+                bridge_face_indices=[], trapped_overhang_face_indices=[],
+            ),
+            warping_risk=WarpingRiskResult(
+                has_warping_risk=False, largest_flat_base_area_mm2=0.0,
+                safe_area_threshold_mm2=5000.0, location=None, face_indices=[],
+            ),
+            sharp_corners=SharpCornerResult(
+                has_sharp_corners=False, sharp_corner_percentage=0.0,
+                corner_count=0, corners=[], corner_face_indices=[],
+            ),
+        )
+        self.assertIsNone(report.powder_escape)
+        self.assertIsNone(report.drain_holes)
+        self.assertIsNone(report.cupping_risk)
+        self.assertIsNone(report.process_family)
+        self.assertIsNone(report.fdm_approximation_note)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 if __name__ == "__main__":
     unittest.main()
