@@ -277,3 +277,51 @@ def check_cavity_access(
     results.sort(key=lambda o: o.estimated_depth_mm / max(o.estimated_diameter_mm, 1e-6), reverse=True)
     true_count = len(results)
     return results[:max_reported], true_count, sorted(all_incident_faces)[:MAX_FACE_INDICES]
+
+
+def classify_openings_by_diameter(
+    mesh: trimesh.Trimesh,
+    min_adequate_diameter_mm: float = 3.0,
+) -> dict:
+    """Count all boundary-loop openings by whether their estimated diameter
+    meets a minimum threshold.
+
+    Distinct from check_cavity_access() which filters by depth/diameter
+    ratio: this function classifies ALL openings by raw diameter only,
+    since for powder escape (SLS/MJF) and drain holes (SLA) the absolute
+    opening size is what matters, not how deep the cavity behind it is.
+
+    Reuses the already-computed _boundary_loops() output and the same
+    loop-diameter formula as check_cavity_access(). Called by the new
+    checks in checks_powder_bed.py and checks_sla.py — the caller already
+    has CavityResult from the main analyze pipeline, so cavities are NOT
+    recomputed here.
+
+    Returns {
+        'adequate':   int,  # loops with estimated diameter >= min_adequate_diameter_mm
+        'inadequate': int,  # loops with estimated diameter < min_adequate_diameter_mm
+        'total':      int,
+    }
+    """
+    loops = _boundary_loops(mesh)
+    if not loops:
+        return {"adequate": 0, "inadequate": 0, "total": 0}
+
+    adequate = 0
+    inadequate = 0
+    for loop in loops:
+        if len(loop) < 3:
+            continue
+        loop_vertices = mesh.vertices[loop]
+        centroid = loop_vertices.mean(axis=0)
+        radii = np.linalg.norm(loop_vertices - centroid, axis=1)
+        diameter = 2.0 * float(np.mean(radii))
+        if diameter < 1e-6:
+            continue  # degenerate loop — skip
+        if diameter >= min_adequate_diameter_mm:
+            adequate += 1
+        else:
+            inadequate += 1
+
+    return {"adequate": adequate, "inadequate": inadequate, "total": adequate + inadequate}
+

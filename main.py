@@ -42,9 +42,11 @@ from checks.support_risk import check_support_risk
 from checks.warping import check_warping_risk
 from checks.build_volume import check_build_volume
 from checks.orientation import auto_orient, rotation_matrix
+from checks.checks_powder_bed import check_powder_escape
+from checks.checks_sla import check_drain_holes, check_cupping_risk
 from material_thresholds import resolve_thresholds, resolve_support_thresholds
 from models import DFMReport
-from scoring import build_report_summary
+from scoring import build_report_summary, build_powder_bed_report_summary, build_sla_report_summary
 from rate_limit import RateLimitMiddleware
 import analysis_cache
 
@@ -150,7 +152,11 @@ def _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_r
     """Mutates the four pose-dependent results in place, converting every
     on-screen marker coordinate back into the original mesh's frame. No-op
     when inv_matrix is None (no rotation was requested -- the results
-    already came from the original mesh untouched)."""
+    already came from the original mesh untouched).
+
+    support_risk and warping_risk may be None on non-FDM paths (SLS/MJF/SLA
+    skip these checks entirely). The None guards below make this safe without
+    any changes to the FDM code path."""
     if inv_matrix is None:
         return
     overhang.overhang_face_centroids = [
@@ -158,11 +164,12 @@ def _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_r
     ]
     for region in thin_wall.thin_regions:
         region.location = _inverse_rotate_point(region.location, inv_matrix)
-    for bridge in support_risk.bridges:
-        bridge.location = _inverse_rotate_point(bridge.location, inv_matrix)
-    for trapped in support_risk.trapped_overhangs:
-        trapped.location = _inverse_rotate_point(trapped.location, inv_matrix)
-    if warping_risk.location:
+    if support_risk is not None:
+        for bridge in support_risk.bridges:
+            bridge.location = _inverse_rotate_point(bridge.location, inv_matrix)
+        for trapped in support_risk.trapped_overhangs:
+            trapped.location = _inverse_rotate_point(trapped.location, inv_matrix)
+    if warping_risk is not None and warping_risk.location:
         warping_risk.location = _inverse_rotate_point(warping_risk.location, inv_matrix)
 
 
@@ -191,6 +198,10 @@ async def analyze_full(
     """Full DFM report — mesh integrity, overhang, wall thickness, cavity,
     bridging/trapped-overhang risk, warping risk, sharp corners, optional
     build-volume fit, optional auto-orient, and a composite score."""
+    _pf = (processFamily or "fdm").lower()
+    if _pf != "fdm":
+        autoOrient = False
+
     thinWallLimit, overhangThreshold = resolve_thresholds(materialKey, thinWallLimit, overhangThreshold, processFamily)
     maxBridgeSpan, warpSafeArea = resolve_support_thresholds(materialKey, process_family=processFamily)
     temp_path, cache_key = await _save_upload_to_temp(file)
@@ -265,12 +276,46 @@ async def analyze_full(
         # is a no-op for every caller that predates this parameter.
         pose_mesh, inv_matrix = _pose_mesh_and_inverse(mesh, rotationXDeg, rotationYDeg, rotationZDeg)
 
-        overhang = await run_in_threadpool(analyze_overhangs, pose_mesh, overhangThreshold)
+        # ── Process-family routing ────────────────────────────────────────────
+        # Thin-wall and build-volume checks run for every process. All other
+        # checks are gated on _pf — FDM path is byte-identical to pre-routing.
+
+        if _pf != "fdm":
+            orient_result = None
+
         thin_wall = await run_in_threadpool(check_thin_walls, pose_mesh, thinWallLimit, thinWallSamples)
-        support_risk = await run_in_threadpool(
-            check_support_risk, pose_mesh, overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan
-        )
-        warping_risk = await run_in_threadpool(check_warping_risk, pose_mesh, warp_safe_area_mm2=warpSafeArea)
+
+        if _pf in ("sls", "mjf"):
+            # Powder bed: overhang, support risk, and warping do not apply.
+            # Powder escape check uses the already-computed cavity result.
+            overhang = _empty_overhang(overhangThreshold)
+            support_risk = None
+            warping_risk = None
+            powder_escape = await run_in_threadpool(
+                check_powder_escape, pose_mesh, cavity
+            )
+            drain_holes = None
+            cupping_risk = None
+        elif _pf == "sla":
+            # Resin: FDM overhang/bridge/warping do not apply.
+            # Drain holes and cupping risk use the already-computed cavity result.
+            overhang = _empty_overhang(overhangThreshold)
+            support_risk = None
+            warping_risk = None
+            powder_escape = None
+            drain_holes = await run_in_threadpool(check_drain_holes, pose_mesh, cavity)
+            cupping_risk = await run_in_threadpool(check_cupping_risk, pose_mesh, cavity)
+        else:
+            # FDM (default) — exact current behavior, zero change.
+            overhang = await run_in_threadpool(analyze_overhangs, pose_mesh, overhangThreshold)
+            support_risk = await run_in_threadpool(
+                check_support_risk, pose_mesh,
+                overhang_angle_limit_deg=overhangThreshold, max_bridge_span_mm=maxBridgeSpan
+            )
+            warping_risk = await run_in_threadpool(check_warping_risk, pose_mesh, warp_safe_area_mm2=warpSafeArea)
+            powder_escape = None
+            drain_holes = None
+            cupping_risk = None
 
         build_volume = None
         if bedX and bedY and bedZ:
@@ -279,12 +324,41 @@ async def analyze_full(
         # Bring every reported marker coordinate back into the ORIGINAL,
         # as-uploaded frame -- the one apps/frontend's raw (never-mutated)
         # geometry is in. No-op when inv_matrix is None.
+        # support_risk and warping_risk are None on non-FDM paths; the
+        # remap function guards against this.
         _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_risk, inv_matrix)
 
-        score, checks, recommendations = build_report_summary(
-            mesh_integrity, overhang, thin_wall, cavity, support_risk, warping_risk, sharp_corners,
-            build_volume, thinWallLimit,
-        )
+        # ── Scoring — routed by process family ───────────────────────────────
+        if _pf in ("sls", "mjf"):
+            score, checks, recommendations = build_powder_bed_report_summary(
+                mesh_integrity, overhang, thin_wall, cavity, powder_escape,
+                sharp_corners, build_volume, thinWallLimit, process_family=_pf,
+            )
+        elif _pf == "sla":
+            score, checks, recommendations = build_sla_report_summary(
+                mesh_integrity, overhang, thin_wall, cavity, drain_holes, cupping_risk,
+                sharp_corners, build_volume, thinWallLimit,
+            )
+        else:
+            # FDM — exact current call
+            score, checks, recommendations = build_report_summary(
+                mesh_integrity, overhang, thin_wall, cavity, support_risk, warping_risk,
+                sharp_corners, build_volume, thinWallLimit,
+            )
+
+        # Process-family disclaimer for non-FDM reports
+        if _pf in ("sls", "mjf"):
+            recommendations.append(
+                f"ℹ️ Overhang, bridge-span, and warping checks are FDM-specific and do not apply to "
+                f"{_pf.upper()} (powder self-supports all geometry). Powder escape hole check is active."
+            )
+        elif _pf == "sla":
+            recommendations.append(
+                "ℹ️ FDM overhang, bridge-span, and warping checks are not applicable for SLA resin. "
+                "Drain hole and cupping risk checks are active. "
+                "Full SLA island-support analysis is a planned roadmap item."
+            )
+
         if orient_result and orient_result.improvement_percent > 10:
             recommendations.append(
                 f"💡 A better orientation reduces overhang by {orient_result.improvement_percent:.1f}% "
@@ -292,11 +366,26 @@ async def analyze_full(
                 f"Y={orient_result.best_orientation.rotation_y_deg}°)."
             )
 
+        # FDM: support_risk/warping_risk are real results; non-FDM: use
+        # empty sentinels so the DFMReport schema stays non-Optional and
+        # the frontend receives consistent field shapes across all processes.
         return DFMReport(
             score=score, checks=checks, mesh_integrity=mesh_integrity, wall_thickness=thin_wall,
-            overhang=overhang, cavity=cavity, support_risk=support_risk, warping_risk=warping_risk,
+            overhang=overhang, cavity=cavity,
+            support_risk=support_risk or _empty_support_risk(),
+            warping_risk=warping_risk or _empty_warping_risk(warpSafeArea),
             sharp_corners=sharp_corners, build_volume=build_volume, auto_orient=orient_result,
             recommendations=recommendations,
+            # Per-process fields
+            powder_escape=powder_escape,
+            drain_holes=drain_holes,
+            cupping_risk=cupping_risk,
+            process_family=_pf,
+            fdm_approximation_note=(
+                None if _pf == "fdm" else
+                f"Overhang, bridge-span, and warping checks are FDM-specific and were not run for "
+                f"{_pf.upper()}. See process-specific check results above."
+            ),
         )
     except HTTPException:
         raise
