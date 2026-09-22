@@ -1483,10 +1483,12 @@ class TestFDMUnchanged(unittest.TestCase):
             wall_thickness=ThinWallResult(
                 has_thin_walls=False, min_wall_thickness_mm=5.0, thin_wall_percentage=0.0,
                 limit_mm=2.0, thin_regions=[], thin_face_indices=[],
+                sample_count=1000, thin_sample_count=0,
             ),
             overhang=OverhangResult(
                 overhang_percentage=0.0, threshold_angle_deg=45.0,
                 overhang_face_centroids=[], overhang_face_indices=[], overhang_face_count=0,
+                total_surface_area_mm2=0.0, overhang_surface_area_mm2=0.0, total_face_count=0,
             ),
             cavity=CavityResult(
                 has_trapped_cavity=False, cavity_count=0, total_trapped_volume_mm3=0.0,
