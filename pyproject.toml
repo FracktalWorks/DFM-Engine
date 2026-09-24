@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.136.1",
     "python-multipart>=0.0.29",
+    "python-dotenv>=1.0",
     "uvicorn>=0.47.0",
     "pydantic>=2.0",
     "trimesh>=4.0",
