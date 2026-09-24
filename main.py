@@ -23,6 +23,9 @@ Endpoints:
   GET  /health                  — Health check
 """
 
+from dotenv import load_dotenv
+load_dotenv()  # must run before any import reads os.environ (rate_limit.py captures DFM_INTERNAL_KEY at import time)
+
 import hashlib
 import os
 import tempfile
