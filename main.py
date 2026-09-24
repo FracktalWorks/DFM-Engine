@@ -95,8 +95,15 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
 
 
 @app.get("/health")
-def health_check():
-    return {"status": "ok", "service": "dfm-checker", "version": "1.0.0"}
+async def health_check():
+    try:
+        import trimesh
+        import asyncio
+        # Dependency verification: ensure trimesh (and its underlying C extensions like embree) are functional
+        await asyncio.to_thread(trimesh.creation.box, extents=[1, 1, 1])
+        return {"status": "ok", "service": "dfm-checker", "version": "1.0.0"}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"status": "unhealthy", "service": "dfm-checker", "error": str(e)})
 
 
 @app.post("/analyze", response_model=DFMReport)

@@ -1190,5 +1190,27 @@ class TestAnalyzeEndpointProcessFamily(unittest.TestCase):
         self.assertNotEqual(report.wall_thickness.limit_mm, DEFAULT_MIN_WALL_THICKNESS_MM)
 
 
+from fastapi.testclient import TestClient
+from unittest.mock import patch
+
+class TestHealthCheck(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(main.app)
+
+    @patch("main.trimesh.creation.box")
+    def test_health_check_success(self, mock_box):
+        mock_box.return_value = True
+        resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "ok")
+
+    @patch("main.trimesh.creation.box")
+    def test_health_check_failure(self, mock_box):
+        mock_box.side_effect = Exception("embree/trimesh broken")
+        resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"]["status"], "unhealthy")
+
+
 if __name__ == "__main__":
     unittest.main()
