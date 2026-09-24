@@ -248,13 +248,65 @@ class AutoOrientResult(BaseModel):
     improvement_percent: float
 
 
-# ── 10. Composite DFM Report ────────────────────────────────────────────────────
+# ── 10. Composite DFM Report ────────────────────────────────────────────────
 
 class CheckSummary(BaseModel):
     """One line per check for the top-of-report summary."""
     name: str
     verdict: Verdict
     detail: str
+
+
+# ── 11. Powder Bed Escape Risk (P1) — SLS / MJF ─────────────────────────────
+
+class PowderEscapeResult(BaseModel):
+    """SLS/MJF: unsintered powder permanently trapped in sealed or
+    insufficiently-vented internal cavities. Two risk cases:
+    - Sealed cavity: no opening at all — powder can never escape.
+    - Narrow opening: an opening exists but is too small (< min diameter)
+      for powder grains to flow out under normal post-processing."""
+    has_escape_risk: bool
+    sealed_cavity_count: int = Field(0, description="Fully sealed voids — no opening at all")
+    inadequate_opening_count: int = Field(0, description="Openings present but too narrow for powder to escape")
+    min_escape_hole_diameter_mm: float = Field(..., description="Diameter threshold used for this check")
+    at_risk_cavities: List[TrappedCavity] = Field(default_factory=list)
+    at_risk_openings: List[NarrowOpening] = Field(default_factory=list)
+
+
+# ── 12. SLA Drain Hole Risk (R1) — SLA / DLP ────────────────────────────────
+
+class DrainHoleResult(BaseModel):
+    """SLA/DLP: uncured liquid resin trapped in sealed or under-vented
+    hollows cannot escape. As the resin post-cures it expands and cracks
+    the surrounding shell. Severity tiers:
+    - Sealed cavity (no opening): block — resin fully trapped.
+    - Single adequate opening: warn — liquid can drain but no air-vent means suction.
+    - Two+ adequate openings: pass — one for liquid out, one for air in."""
+    has_drain_risk: bool
+    sealed_cavity_count: int = Field(0, description="No opening — resin fully trapped")
+    single_opening_count: int = Field(0, description="One hole only — liquid can drain but no vent")
+    min_drain_diameter_mm: float = Field(..., description="Minimum adequate opening diameter used")
+    at_risk_cavities: List[TrappedCavity] = Field(default_factory=list)
+
+
+# ── 13. SLA Cupping Risk (R2) — SLA / DLP ───────────────────────────────────
+
+class CuppingRegion(BaseModel):
+    """A concave hollow region whose opening faces the build plate."""
+    location: List[float] = Field(..., description="Approximate [x, y, z] centroid of the opening, in mm")
+    area_mm2: float = Field(..., description="Estimated area of the cupping opening")
+
+
+class CuppingRiskResult(BaseModel):
+    """SLA/DLP: concave hollow geometries facing the build plate create
+    suction against the FEP film during each layer's peel separation.
+    Sufficient suction can delaminate the layer or rip the print off the
+    plate entirely. Detected by finding boundary-loop openings whose
+    outward normal aligns with the build-plate pull direction (-Z for
+    standard SLA upside-down printing)."""
+    has_cupping_risk: bool
+    cupping_region_count: int = 0
+    cupping_regions: List[CuppingRegion] = Field(default_factory=list)
 
 
 class DFMReport(BaseModel):
@@ -273,3 +325,19 @@ class DFMReport(BaseModel):
     )
     auto_orient: Optional[AutoOrientResult] = Field(None, description="Only present if requested")
     recommendations: List[str] = Field(default_factory=list)
+    # ── Per-process fields — None for processes that don't use them ──────────
+    powder_escape: Optional[PowderEscapeResult] = Field(
+        None, description="SLS/MJF only — powder entrapment risk in internal cavities"
+    )
+    drain_holes: Optional[DrainHoleResult] = Field(
+        None, description="SLA/DLP only — resin drain-hole adequacy"
+    )
+    cupping_risk: Optional[CuppingRiskResult] = Field(
+        None, description="SLA/DLP only — FEP suction cupping risk for plate-facing hollows"
+    )
+    process_family: Optional[str] = Field(
+        None, description="The process family this report was scored for (fdm/sls/mjf/sla)"
+    )
+    fdm_approximation_note: Optional[str] = Field(
+        None, description="Set on non-FDM reports to document which FDM-specific checks were skipped"
+    )

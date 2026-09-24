@@ -151,10 +151,6 @@ PROCESS_DEFAULT_THRESHOLDS: dict[str, ProcessDfmDefaults] = {
         min_wall_thickness_mm=0.5, max_overhang_angle_deg=30.0,
         max_bridge_span_mm=15.0, warp_safe_area_mm2=4000.0,
     ),
-    "dlp": ProcessDfmDefaults(  # same vat-photopolymerization family as SLA, same numbers
-        min_wall_thickness_mm=0.5, max_overhang_angle_deg=30.0,
-        max_bridge_span_mm=15.0, warp_safe_area_mm2=4000.0,
-    ),
     # Powder-bed fusion (SLS nylon powder). Minimum wall driven by powder
     # grain size/laser spot rather than a nozzle -- thinner than FDM's
     # generic default, coarser than SLA's light-cured resolution.
