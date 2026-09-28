@@ -9,11 +9,125 @@ initial STL load/parse so a garbage upload fails fast with a clear message
 instead of an unhandled exception downstream.
 """
 
-from typing import Optional
+from typing import Optional, BinaryIO, Union
+from pathlib import Path
+import struct
+import io
+import re
 
 import numpy as np
 import trimesh
 from trimesh.geometry import faces_to_edges
+
+MAX_TRIANGLE_COUNT = 3_000_000
+
+class MeshTooComplexError(ValueError):
+    """Raised when a mesh should be rejected due to excessive complexity"""
+
+def _scan_ascii_stream(stream: BinaryIO, max_triangles: int) -> int:
+    count = 0
+    while True:
+        line = stream.readline(65536)
+        if not line:
+            break
+        stripped = line.lstrip().lower()
+        if stripped.startswith(b"facet"):
+            count += 1
+            if count > max_triangles:
+                raise MeshTooComplexError(
+                    f"This mesh has at least {count:,} triangles, above the "
+                    f"{max_triangles:,}-triangle limit this service can process — "
+                    "please simplify/decimate the mesh."
+                )
+    return count
+
+def _check_stream_complexity_preload(
+    stream: BinaryIO,
+    file_size: int,
+    max_triangles: int,
+) -> Optional[int]:
+    if file_size < 84:
+        stream.seek(0)
+        sample = stream.read(84)
+        if sample.lstrip().lower().startswith(b"solid"):
+            stream.seek(0)
+            return _scan_ascii_stream(stream, max_triangles)
+        return 0
+
+    header = stream.read(84)
+    if len(header) < 84:
+        return 0
+
+    raw_count = struct.unpack("<I", header[80:84])[0]
+    expected_binary_size = 84 + raw_count * 50
+
+    if file_size == expected_binary_size:
+        if raw_count > max_triangles:
+            raise MeshTooComplexError(
+                f"This mesh specifies {raw_count:,} triangles, above the "
+                f"{max_triangles:,}-triangle limit this service can process — "
+                "please simplify/decimate the mesh."
+            )
+        return raw_count
+
+    starts_with_solid = header[:6].lstrip().lower().startswith(b"solid")
+
+    if not starts_with_solid:
+        if raw_count > max_triangles:
+            raise MeshTooComplexError(
+                f"This mesh specifies {raw_count:,} triangles, above the "
+                f"{max_triangles:,}-triangle limit this service can process — "
+                "please simplify/decimate the mesh."
+            )
+        return raw_count
+
+    stream.seek(0)
+    sample = stream.read(4096)
+    has_null_bytes = b"\x00" in sample
+    has_facet_keyword = bool(re.search(rb"\bfacet\b", sample, re.IGNORECASE))
+
+    if has_null_bytes or not has_facet_keyword:
+        if raw_count > max_triangles:
+            raise MeshTooComplexError(
+                f"This mesh specifies {raw_count:,} triangles, above the "
+                f"{max_triangles:,}-triangle limit this service can process — "
+                "please simplify/decimate the mesh."
+            )
+        return raw_count
+
+    stream.seek(0)
+    return _scan_ascii_stream(stream, max_triangles)
+
+def check_mesh_complexity_preload(
+    source: Union[str, Path, bytes, BinaryIO],
+    max_triangles: int = MAX_TRIANGLE_COUNT,
+) -> Optional[int]:
+    if isinstance(source, (str, Path)):
+        file_path = Path(source)
+        if not file_path.exists():
+            return None
+        file_size = file_path.stat().st_size
+        if file_size == 0:
+            raise ValueError("Empty or corrupted mesh")
+        with open(file_path, "rb") as f:
+            return _check_stream_complexity_preload(f, file_size, max_triangles)
+    elif isinstance(source, (bytes, bytearray)):
+        file_size = len(source)
+        if file_size == 0:
+            raise ValueError("Empty or corrupted mesh")
+        bio = io.BytesIO(source)
+        return _check_stream_complexity_preload(bio, file_size, max_triangles)
+    elif hasattr(source, "read") and hasattr(source, "seek"):
+        pos = source.tell()
+        source.seek(0, 2)
+        file_size = source.tell() - pos
+        source.seek(pos)
+        if file_size == 0:
+            raise ValueError("Empty or corrupted mesh")
+        result = _check_stream_complexity_preload(source, file_size, max_triangles)
+        source.seek(pos)
+        return result
+    return None
 
 from models import MeshIntegrityResult
 
@@ -24,6 +138,7 @@ def load_stl_or_none(stl_path: str) -> tuple[Optional[trimesh.Trimesh], Optional
     """M8 — attempt to parse the file. Returns (mesh, None) on success or
     (None, error_message) on failure, so the caller can fail fast."""
     try:
+        check_mesh_complexity_preload(stl_path)
         mesh = trimesh.load(stl_path, force="mesh")
         if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
             return None, "File parsed but contains no triangles."
