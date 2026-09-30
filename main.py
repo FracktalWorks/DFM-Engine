@@ -76,10 +76,15 @@ app.add_middleware(
 MAX_UPLOAD_BYTES = 50 * 1000 * 1000  # 50MB (decimal) — must match apps/backend's dfm.py/upload.py and every frontend client-side cap, all of which tie to Supabase's real bucket file_size_limit (also 50MB decimal). Was raised to 100MB here, then found live that the app-wide 100MB was never actually deliverable -- Supabase itself has always capped uploads well below that, so files between 50-100MB passed every check up to this one and then 413'd invisibly at the one layer that actually enforced a real limit. Reverted back to the number that's actually true everywhere.
 
 
-async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
+async def _save_upload_to_temp(file: UploadFile, request: Request = None) -> tuple[str, str]:
     """Returns (temp_path, sha256_hex) -- the hash is computed in the same
     streaming pass as the size-capped write, so callers get a cache key for
     free instead of re-reading the file to hash it separately."""
+    if request:
+        content_length = request.headers.get("content-length")
+        if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
+            
     if not file.filename.lower().endswith(".stl"):
         raise HTTPException(status_code=400, detail="Only STL files are supported.")
     fd, temp_path = tempfile.mkstemp(suffix=".stl")
@@ -182,6 +187,7 @@ def _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_r
 
 @app.post("/analyze", response_model=DFMReport)
 async def analyze_full(
+    request: Request,
     file: UploadFile = File(..., description="STL file to analyze"),
     overhangThreshold: Optional[float] = Form(None, description="Explicit override — takes precedence over materialKey"),
     thinWallLimit: Optional[float] = Form(None, description="Explicit override — takes precedence over materialKey"),
@@ -211,7 +217,7 @@ async def analyze_full(
 
     thinWallLimit, overhangThreshold = resolve_thresholds(materialKey, thinWallLimit, overhangThreshold, processFamily)
     maxBridgeSpan, warpSafeArea = resolve_support_thresholds(materialKey, process_family=processFamily)
-    temp_path, cache_key = await _save_upload_to_temp(file)
+    temp_path, cache_key = await _save_upload_to_temp(file, request)
     try:
         # Same file re-analyzed with only a different materialKey (the common
         # "toggle through materials" flow) skips STL re-parsing and, most
