@@ -102,6 +102,28 @@ class TestMeshIntegrity(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_oversized_mesh_is_rejected_preload(self):
+        """Synthetic mesh with 3,000,001 triangles should trigger early rejection."""
+        import struct
+        raw_count = 3_000_001
+        expected_size = 84 + raw_count * 50
+        
+        fd, path = tempfile.mkstemp(suffix=".stl")
+        with os.fdopen(fd, "wb") as f:
+            header = b"\x00" * 80 + struct.pack("<I", raw_count)
+            f.write(header)
+            f.seek(expected_size - 1)
+            f.write(b"\x00")
+            
+        try:
+            result, loaded = check_mesh_integrity(path)
+            self.assertFalse(result.is_valid_format)
+            self.assertIsNone(loaded)
+            self.assertIn("3,000,001 triangles", result.issues[0])
+            self.assertIn("limit", result.issues[0])
+        finally:
+            os.remove(path)
+
     def test_open_mesh_is_not_watertight(self):
         mesh = trimesh.creation.box(extents=[10, 10, 10])
         # Remove one face to create an open boundary
