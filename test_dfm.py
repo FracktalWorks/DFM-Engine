@@ -103,9 +103,11 @@ class TestMeshIntegrity(unittest.TestCase):
             os.remove(path)
 
     def test_oversized_mesh_is_rejected_preload(self):
-        """Synthetic mesh with 3,000,001 triangles should trigger early rejection."""
+        """One past DFM's own cap is rejected before trimesh parses it (#203:
+        a legal 996k-triangle upload OOM-killed the 4 GiB service)."""
         import struct
-        raw_count = 3_000_001
+        from checks.mesh_limits import MAX_TRIANGLE_COUNT
+        raw_count = MAX_TRIANGLE_COUNT + 1
         expected_size = 84 + raw_count * 50
         
         fd, path = tempfile.mkstemp(suffix=".stl")
@@ -119,10 +121,18 @@ class TestMeshIntegrity(unittest.TestCase):
             result, loaded = check_mesh_integrity(path)
             self.assertFalse(result.is_valid_format)
             self.assertIsNone(loaded)
-            self.assertIn("3,000,001 triangles", result.issues[0])
+            self.assertIn(f"{raw_count:,} triangles", result.issues[0])
             self.assertIn("limit", result.issues[0])
         finally:
             os.remove(path)
+
+    def test_dfm_cap_is_below_what_the_upload_cap_allows(self):
+        """The cap must be able to trip on a legal upload: a 50 MB binary STL
+        holds ~1M triangles, which OOM'd the service. A cap at or above that
+        (e.g. the slicer's 3M) protects nothing."""
+        from checks.mesh_limits import MAX_TRIANGLE_COUNT
+        max_upload_triangles = (50 * 1000 * 1000 - 84) // 50
+        self.assertLess(MAX_TRIANGLE_COUNT, max_upload_triangles // 2)
 
     def test_open_mesh_is_not_watertight(self):
         mesh = trimesh.creation.box(extents=[10, 10, 10])

@@ -3,21 +3,34 @@ Mesh complexity limits and pre-load validation helpers.
 Guards the server against out-of-memory crashes and resource exhaustion
 from multi-million triangle models before trimesh.load() parses them into RAM.
 
-This is a separate copy of apps/slicer-service/geometry.py's
-check_mesh_complexity_preload() and its limits, not shared code: the two
-services deploy independently. Keep MAX_TRIANGLE_COUNT,
-NON_WATERTIGHT_TRIANGLE_LIMIT and the parsing rules in step with that file
-(and apps/frontend/src/lib/safeStlLoad.ts) by hand when changing either.
+The parsing rules are a separate copy of fracktal-ops'
+apps/slicer-service/geometry.py check_mesh_complexity_preload(), not shared
+code (the services deploy independently); keep them in step by hand.
+
+The LIMIT is DFM's own, not the slicer's. DFM's per-face work (ray casts,
+face adjacency, auto-orient's candidate poses) costs ~4.6 KB of RAM per
+triangle, measured 2026-09-30 through /analyze with autoOrient=true on the
+production image at its Cloud Run limits (4 GiB, 2 vCPU):
+    298k triangles, 1 request   -> 1.40 GiB peak
+    248k triangles, 3 at once   -> 2.59 GiB peak
+    498k triangles, 1 request   -> 2.30 GiB peak
+    996k triangles, 1 request   -> OOM-killed (a legal 49 MB upload)
+The slicer's 3M cap could never trip here: the 50 MB upload cap already
+stops a well-formed binary STL near 1M triangles, and one of those alone
+takes the service down. 250k with --concurrency=3 keeps the worst case
+near 2.6 GiB. Override with DFM_MAX_TRIANGLES if the instance size or
+concurrency changes -- re-measure first.
 """
 
 import io
+import os
 import re
 import struct
 from pathlib import Path
 from typing import BinaryIO, Optional, Union
 
 NON_WATERTIGHT_TRIANGLE_LIMIT = 20_000
-MAX_TRIANGLE_COUNT = 3_000_000
+MAX_TRIANGLE_COUNT = int(os.environ.get("DFM_MAX_TRIANGLES", "250000"))
 
 
 class MeshTooComplexError(ValueError):
