@@ -94,8 +94,12 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
                 hasher.update(chunk)
                 f.write(chunk)
     except HTTPException:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
         raise
     except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
         raise HTTPException(status_code=400, detail="Failed to read uploaded file.")
     return temp_path, hasher.hexdigest()
 
