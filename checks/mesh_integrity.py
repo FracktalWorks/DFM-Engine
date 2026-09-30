@@ -16,6 +16,7 @@ import trimesh
 from trimesh.geometry import faces_to_edges
 
 from models import MeshIntegrityResult
+from checks.mesh_limits import check_mesh_complexity_preload, MAX_TRIANGLE_COUNT, MeshTooComplexError
 
 MAX_FACE_INDICES = 10_000  # generous cap for plain-int lists (cheap vs. [x,y,z] location arrays)
 
@@ -24,10 +25,15 @@ def load_stl_or_none(stl_path: str) -> tuple[Optional[trimesh.Trimesh], Optional
     """M8 — attempt to parse the file. Returns (mesh, None) on success or
     (None, error_message) on failure, so the caller can fail fast."""
     try:
+        # Pre-load check: reject oversized binary or ASCII STLs before full parsing
+        check_mesh_complexity_preload(stl_path, max_triangles=MAX_TRIANGLE_COUNT)
+
         mesh = trimesh.load(stl_path, force="mesh")
         if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
             return None, "File parsed but contains no triangles."
         return mesh, None
+    except MeshTooComplexError as e:
+        return None, str(e)
     except Exception as e:
         return None, f"Failed to parse STL file: {e}"
 
