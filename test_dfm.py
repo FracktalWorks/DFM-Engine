@@ -1548,6 +1548,45 @@ class TestFDMUnchanged(unittest.TestCase):
         self.assertIsNone(report.fdm_approximation_note)
 
 
+
+class TestUnloadableMeshMessage(unittest.TestCase):
+    """A valid STL over the triangle cap must not be reported as unparseable
+    (a 309,223-triangle sculpted model was told to "re-export", 2026-10-06)."""
+
+    def _invalid(self, reason):
+        from models import MeshIntegrityResult
+        return MeshIntegrityResult(
+            is_valid_format=False, is_watertight=False, is_manifold=False,
+            has_inverted_normals=False, has_volume=False, hole_count=0,
+            degenerate_face_count=0, volume_mm3=0.0, triangle_count=0,
+            issues=[reason], hole_locations=[], degenerate_face_locations=[],
+        )
+
+    def test_too_many_triangles_says_so_in_every_process(self):
+        from scoring import build_report_summary, build_powder_bed_report_summary, build_sla_report_summary
+        from checks.mesh_limits import MAX_TRIANGLE_COUNT
+        reason = (f"This mesh specifies 309,223 triangles, above the {MAX_TRIANGLE_COUNT:,}-triangle "
+                  "limit - please simplify/decimate the mesh.")
+        mi = self._invalid(reason)
+        for score, checks, recs in (
+            build_report_summary(mi, None, None, None, None, None, None, None, 2.0),
+            build_powder_bed_report_summary(mi, None, None, None, None, None, None, 2.0),
+            build_sla_report_summary(mi, None, None, None, None, None, None, None, 2.0),
+        ):
+            self.assertEqual(score, 0)
+            self.assertIn("309,223 triangles", checks[0].detail)
+            self.assertNotIn("could not be parsed", checks[0].detail)
+            self.assertIn("Simplify", recs[0])
+            self.assertNotIn("Re-export", recs[0])
+
+    def test_a_real_parse_failure_still_says_re_export(self):
+        from scoring import build_report_summary
+        score, checks, recs = build_report_summary(
+            self._invalid("Failed to parse STL file: bad header"), None, None, None, None, None, None, None, 2.0)
+        self.assertIn("could not be parsed", checks[0].detail)
+        self.assertIn("bad header", checks[0].detail)
+        self.assertIn("Re-export", recs[0])
+
 if __name__ == "__main__":
     unittest.main()
 

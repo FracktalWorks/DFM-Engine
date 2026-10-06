@@ -31,6 +31,7 @@ measured value, the threshold it's judged against, and what to do about it
 in one line, not just a bare number.
 """
 
+from checks.mesh_limits import MAX_TRIANGLE_COUNT
 from typing import List, Optional
 
 from models import (
@@ -51,6 +52,31 @@ WEIGHT_DIMENSIONAL = 20.0
 WEIGHT_ADVISORY = 10.0
 
 
+
+def _unloadable_mesh_summary(mesh_integrity: MeshIntegrityResult) -> tuple[int, List[CheckSummary], List[str]]:
+    """The early return when the mesh could not be loaded, saying WHY.
+
+    A mesh over the triangle cap is a perfectly valid STL: telling its owner
+    "could not be parsed, re-export" sends them round in circles (found with a
+    309,223-triangle sculpted model, 2026-10-06). Only a genuine parse failure
+    gets the re-export advice.
+    """
+    reason = (mesh_integrity.issues or ["File could not be parsed."])[0]
+    if "-triangle limit" in reason:
+        return 0, [CheckSummary(
+            name="Mesh Integrity", verdict="fail",
+            detail=f"Found: {reason}\nRequired: at most {MAX_TRIANGLE_COUNT:,} triangles for automatic analysis.",
+        )], [
+            f"⛔ This model is too detailed for automatic analysis. Simplify (decimate) it to under "
+            f"{MAX_TRIANGLE_COUNT:,} triangles in your CAD or mesh tool and upload it again, "
+            "or use Get Help so our team can quote it."
+        ]
+    return 0, [CheckSummary(
+        name="Mesh Integrity", verdict="fail",
+        detail=f"Found: File could not be parsed as STL ({reason}).\nRequired: A valid binary or ASCII STL file.",
+    )], ["⛔ CRITICAL: The uploaded file could not be read as a valid STL. Re-export and try again."]
+
+
 def build_report_summary(
     mesh_integrity: MeshIntegrityResult,
     overhang: OverhangResult,
@@ -66,12 +92,7 @@ def build_report_summary(
     recommendations: List[str] = []
 
     if not mesh_integrity.is_valid_format:
-        return 0, [CheckSummary(
-            name="Mesh Integrity", verdict="fail",
-            detail="Found: File could not be parsed as STL.\nRequired: A valid binary or ASCII STL file.",
-        )], [
-            "⛔ CRITICAL: The uploaded file could not be read as a valid STL. Re-export and try again."
-        ]
+        return _unloadable_mesh_summary(mesh_integrity)
 
     structural_severity = 0.0
     support_severity = 0.0
@@ -460,10 +481,7 @@ def build_powder_bed_report_summary(
     recommendations: List[str] = []
 
     if not mesh_integrity.is_valid_format:
-        return 0, [CheckSummary(
-            name="Mesh Integrity", verdict="fail",
-            detail="Found: File could not be parsed as STL.\nRequired: A valid binary or ASCII STL file.",
-        )], ["⛔ CRITICAL: The uploaded file could not be read as a valid STL. Re-export and try again."]
+        return _unloadable_mesh_summary(mesh_integrity)
 
     structural_severity = 0.0
     escape_severity = 0.0
@@ -694,10 +712,7 @@ def build_sla_report_summary(
     recommendations: List[str] = []
 
     if not mesh_integrity.is_valid_format:
-        return 0, [CheckSummary(
-            name="Mesh Integrity", verdict="fail",
-            detail="Found: File could not be parsed as STL.\nRequired: A valid binary or ASCII STL file.",
-        )], ["⛔ CRITICAL: The uploaded file could not be read as a valid STL. Re-export and try again."]
+        return _unloadable_mesh_summary(mesh_integrity)
 
     structural_severity = 0.0
     resin_risk_severity = 0.0
