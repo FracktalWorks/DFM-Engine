@@ -53,6 +53,27 @@ from scoring import build_report_summary, build_powder_bed_report_summary, build
 from rate_limit import RateLimitMiddleware
 import analysis_cache
 
+# ── Sentry (error tracking, fracktal-ops#201) ────────────────────────────
+# No-op unless SENTRY_DSN is set (local dev, tests). On Cloud Run the DSN is
+# attached once by fracktal-ops' scripts/ops/setup_sentry.sh; deploys only
+# swap the image, so it survives every release. Unhandled exceptions and
+# every logger.error() become Sentry events.
+if os.getenv("SENTRY_DSN"):
+    import logging
+
+    import sentry_sdk
+    from sentry_sdk.integrations.logging import LoggingIntegration
+
+    sentry_sdk.init(
+        dsn=os.environ["SENTRY_DSN"],
+        environment=os.getenv("SENTRY_ENVIRONMENT", "development"),
+        # Cloud Run sets K_REVISION per deploy, so each release is told apart.
+        release=os.getenv("SENTRY_RELEASE") or os.getenv("K_REVISION"),
+        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.0")),
+        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+    )
+    sentry_sdk.set_tag("service", os.getenv("K_SERVICE", "dfm"))
+
 app = FastAPI(
     title="Fracktal DFM Checker",
     description="Standalone public Design-for-Manufacturing printability analysis for FDM 3D printing.",
