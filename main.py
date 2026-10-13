@@ -383,6 +383,14 @@ async def analyze_full(
                 "Full SLA island-support analysis is a planned roadmap item."
             )
 
+        if mesh_integrity.simplified_for_analysis:
+            recommendations.append(
+                f"ℹ️ This model is very detailed ({mesh_integrity.triangle_count:,} triangles), so it was checked "
+                f"on a simplified copy ({mesh_integrity.analysis_triangle_count:,} triangles). Holes and mesh "
+                "integrity were checked on the full model; thin-wall and sharp-corner results are approximate. "
+                "Printing always uses the full-detail file."
+            )
+
         if orient_result and orient_result.improvement_percent > 10:
             recommendations.append(
                 f"💡 A better orientation reduces overhang by {orient_result.improvement_percent:.1f}% "

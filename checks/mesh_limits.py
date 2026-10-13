@@ -30,7 +30,17 @@ from pathlib import Path
 from typing import BinaryIO, Optional, Union
 
 NON_WATERTIGHT_TRIANGLE_LIMIT = 20_000
+# Per-face analysis budget (above). A mesh over it is no longer refused: it is
+# analysed on a simplified copy (checks/mesh_integrity.py, issue #10).
 MAX_TRIANGLE_COUNT = int(os.environ.get("DFM_MAX_TRIANGLES", "250000"))
+# What the simplified copy is reduced to -- under the budget above.
+ANALYSIS_TARGET_TRIANGLES = int(os.environ.get("DFM_ANALYSIS_TARGET_TRIANGLES", "200000"))
+# Hard ceiling on what is loaded at all. Measured 2026-10-13 on a 1.31M-face
+# mesh (66 MB): load +220 MiB, integrity +370 MiB, decimation to 200k peaks
+# at +660 MiB, ~7 s. Simplifications run one at a time, so the worst case is
+# one of those plus three ordinary analyses (~2.6 GiB) on the 4 GiB instance.
+# The 50 MB upload cap already keeps binary STLs near 1M faces.
+MAX_LOAD_TRIANGLE_COUNT = int(os.environ.get("DFM_MAX_LOAD_TRIANGLES", "1500000"))
 
 
 class MeshTooComplexError(ValueError):

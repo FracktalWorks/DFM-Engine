@@ -42,6 +42,14 @@ class MeshIntegrityResult(BaseModel):
     unit_scale_warning: Optional[str] = Field(
         None, description="Set when the bounding box size suggests a units mistake (e.g. inches uploaded as mm)"
     )
+    simplified_for_analysis: bool = Field(
+        False,
+        description="True when the mesh was over the per-face budget: integrity fields above describe the "
+                    "ORIGINAL mesh, every other check ran on a simplified copy (analysis_triangle_count faces)",
+    )
+    analysis_triangle_count: Optional[int] = Field(
+        None, description="Faces in the simplified copy the non-integrity checks ran on (None = the original)"
+    )
     degenerate_face_indices: List[int] = Field(
         default_factory=list,
         description="Original mesh face indices of every degenerate triangle -- for solid-highlight rendering, not just point markers. Cheap (plain ints), capped much higher than the location list.",
