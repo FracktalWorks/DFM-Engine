@@ -103,28 +103,37 @@ class TestMeshIntegrity(unittest.TestCase):
             os.remove(path)
 
     def test_oversized_mesh_is_rejected_preload(self):
-        """One past DFM's own cap is rejected before trimesh parses it (#203:
-        a legal 996k-triangle upload OOM-killed the 4 GiB service)."""
+        """One past the hard LOAD ceiling is rejected before trimesh parses it
+        (#203: a legal 996k-triangle upload OOM-killed the 4 GiB service).
+        Over the per-face budget alone is no longer refused -- see
+        TestLargeMeshSimplification."""
         import struct
-        from checks.mesh_limits import MAX_TRIANGLE_COUNT
-        raw_count = MAX_TRIANGLE_COUNT + 1
+        from unittest.mock import patch
+        raw_count = 1001
         expected_size = 84 + raw_count * 50
-        
+
         fd, path = tempfile.mkstemp(suffix=".stl")
         with os.fdopen(fd, "wb") as f:
             header = b"\x00" * 80 + struct.pack("<I", raw_count)
             f.write(header)
             f.seek(expected_size - 1)
             f.write(b"\x00")
-            
+
         try:
-            result, loaded = check_mesh_integrity(path)
+            with patch("checks.mesh_integrity.MAX_LOAD_TRIANGLE_COUNT", 1000),                  patch("checks.mesh_integrity.trimesh.load") as load:
+                result, loaded = check_mesh_integrity(path)
+            load.assert_not_called()
             self.assertFalse(result.is_valid_format)
             self.assertIsNone(loaded)
             self.assertIn(f"{raw_count:,} triangles", result.issues[0])
             self.assertIn("limit", result.issues[0])
         finally:
             os.remove(path)
+
+    def test_load_ceiling_admits_any_legal_upload(self):
+        """A 50 MB binary STL (~1M triangles) is loaded and simplified, not refused."""
+        from checks.mesh_limits import MAX_LOAD_TRIANGLE_COUNT
+        self.assertGreaterEqual(MAX_LOAD_TRIANGLE_COUNT, (50 * 1000 * 1000 - 84) // 50)
 
     def test_dfm_cap_is_below_what_the_upload_cap_allows(self):
         """The cap must be able to trip on a legal upload: a 50 MB binary STL
@@ -1592,3 +1601,77 @@ if __name__ == "__main__":
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLargeMeshSimplification(unittest.TestCase):
+    """DFM-Engine #10: a mesh over the per-face budget (e.g. a 534k-face
+    sculpted model) used to get no DFM at all. Now integrity is measured on
+    the original and the other checks run on a simplified copy. The budget is
+    patched down (5,000 / 3,000) so these run in seconds; the real numbers
+    are 250k / 200k (mesh_limits.py)."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        analysis_cache._cache.clear()
+        for name, value in (("MAX_TRIANGLE_COUNT", 5_000), ("ANALYSIS_TARGET_TRIANGLES", 3_000)):
+            p = patch(f"checks.mesh_integrity.{name}", value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _integrity(self, mesh):
+        path = _write_stl(mesh)
+        try:
+            return check_mesh_integrity(path)
+        finally:
+            os.remove(path)
+
+    def test_a_very_detailed_mesh_is_analysed_on_a_simplified_copy(self):
+        sphere = trimesh.creation.icosphere(subdivisions=5, radius=20)  # 20,480 faces
+        result, mesh = self._integrity(sphere)
+        self.assertTrue(result.is_valid_format)
+        self.assertEqual(result.triangle_count, 20_480)  # integrity describes the original
+        self.assertTrue(result.simplified_for_analysis)
+        self.assertLessEqual(len(mesh.faces), 5_000)
+        self.assertEqual(result.analysis_triangle_count, len(mesh.faces))
+        self.assertTrue(mesh.is_watertight)
+        self.assertAlmostEqual(mesh.volume, sphere.volume, delta=sphere.volume * 0.02)
+
+    def test_holes_are_found_on_the_original_even_if_simplification_would_hide_them(self):
+        sphere = trimesh.creation.icosphere(subdivisions=5, radius=20)
+        sphere.faces = sphere.faces[:-1]  # one missing triangle
+        result, _ = self._integrity(sphere)
+        self.assertFalse(result.is_watertight)
+        self.assertGreaterEqual(result.hole_count, 1)
+        self.assertTrue(result.simplified_for_analysis)
+
+    def test_a_thin_wall_is_still_found_and_a_clean_part_gains_no_failure(self):
+        outer = trimesh.creation.icosphere(subdivisions=5, radius=20)
+        inner = trimesh.creation.icosphere(subdivisions=5, radius=19.6)
+        inner.invert()
+        shell = trimesh.util.concatenate([outer, inner])  # 0.4 mm wall, 40,960 faces
+        _, shell_mesh = self._integrity(shell)
+        thin = check_thin_walls(shell_mesh, limit_mm=1.0, sample_count=400)
+        self.assertTrue(thin.has_thin_walls)
+
+        _, solid_mesh = self._integrity(trimesh.creation.icosphere(subdivisions=5, radius=20))
+        self.assertFalse(check_thin_walls(solid_mesh, limit_mm=1.0, sample_count=400).has_thin_walls)
+
+    def test_small_meshes_are_untouched(self):
+        box = trimesh.creation.box(extents=[10, 10, 10])
+        result, mesh = self._integrity(box)
+        self.assertFalse(result.simplified_for_analysis)
+        self.assertIsNone(result.analysis_triangle_count)
+        self.assertEqual(len(mesh.faces), 12)
+
+    def test_the_report_says_it_ran_on_a_simplified_copy(self):
+        sphere = trimesh.creation.icosphere(subdivisions=5, radius=20)
+        upload = UploadFile(file=io.BytesIO(sphere.export(file_type="stl")), filename="sculpt.stl")
+        report = asyncio.run(main.analyze_full(
+            file=upload, overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
+            bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+            rotationXDeg=0.0, rotationYDeg=0.0, rotationZDeg=0.0,
+        ))
+        self.assertTrue(report.mesh_integrity.simplified_for_analysis)
+        self.assertGreater(report.score, 0)
+        self.assertTrue(any("simplified copy" in r for r in report.recommendations))
+

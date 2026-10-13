@@ -9,6 +9,7 @@ initial STL load/parse so a garbage upload fails fast with a clear message
 instead of an unhandled exception downstream.
 """
 
+import threading
 from typing import Optional
 
 import numpy as np
@@ -16,7 +17,13 @@ import trimesh
 from trimesh.geometry import faces_to_edges
 
 from models import MeshIntegrityResult
-from checks.mesh_limits import check_mesh_complexity_preload, MAX_TRIANGLE_COUNT, MeshTooComplexError
+from checks.mesh_limits import (
+    ANALYSIS_TARGET_TRIANGLES,
+    MAX_LOAD_TRIANGLE_COUNT,
+    MAX_TRIANGLE_COUNT,
+    MeshTooComplexError,
+    check_mesh_complexity_preload,
+)
 
 MAX_FACE_INDICES = 10_000  # generous cap for plain-int lists (cheap vs. [x,y,z] location arrays)
 
@@ -26,7 +33,9 @@ def load_stl_or_none(stl_path: str) -> tuple[Optional[trimesh.Trimesh], Optional
     (None, error_message) on failure, so the caller can fail fast."""
     try:
         # Pre-load check: reject oversized binary or ASCII STLs before full parsing
-        check_mesh_complexity_preload(stl_path, max_triangles=MAX_TRIANGLE_COUNT)
+        # Over the per-face budget is fine here (it gets simplified for the
+        # analysis); only the hard load ceiling refuses.
+        check_mesh_complexity_preload(stl_path, max_triangles=MAX_LOAD_TRIANGLE_COUNT)
 
         mesh = trimesh.load(stl_path, force="mesh")
         if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
@@ -38,7 +47,59 @@ def load_stl_or_none(stl_path: str) -> tuple[Optional[trimesh.Trimesh], Optional
         return None, f"Failed to parse STL file: {e}"
 
 
+# One very detailed mesh is loaded + simplified at a time (memory, see mesh_limits.py).
+_SIMPLIFY_LOCK = threading.Lock()
+
+
 def check_mesh_integrity(stl_path: str) -> tuple[MeshIntegrityResult, Optional[trimesh.Trimesh]]:
+    """
+    Mesh integrity for the uploaded file, plus the mesh every other check runs on.
+
+    A mesh over the per-face budget (MAX_TRIANGLE_COUNT, e.g. a 534k-face
+    sculpted model) used to get no DFM at all. Now integrity -- holes,
+    non-manifold edges, volume -- is measured on the ORIGINAL (decimation can
+    close holes, so it must never be measured on the copy), and the other
+    checks run on a quadric-decimated copy of ANALYSIS_TARGET_TRIANGLES faces.
+    The result says so (simplified_for_analysis / analysis_triangle_count).
+    Slicing and printing always use the full-detail file; this copy is DFM-only.
+    """
+    try:
+        declared = check_mesh_complexity_preload(stl_path, max_triangles=MAX_LOAD_TRIANGLE_COUNT)
+    except (MeshTooComplexError, ValueError):
+        declared = None  # _check_mesh_integrity_full reports the same error
+    if declared and declared > MAX_TRIANGLE_COUNT:
+        with _SIMPLIFY_LOCK:
+            return _simplify_for_analysis(*_check_mesh_integrity_full(stl_path))
+    result, mesh = _check_mesh_integrity_full(stl_path)
+    if mesh is not None and len(mesh.faces) > MAX_TRIANGLE_COUNT:  # count not knowable before load
+        with _SIMPLIFY_LOCK:
+            return _simplify_for_analysis(result, mesh)
+    return result, mesh
+
+
+def _simplify_for_analysis(
+    result: MeshIntegrityResult, mesh: Optional[trimesh.Trimesh]
+) -> tuple[MeshIntegrityResult, Optional[trimesh.Trimesh]]:
+    if mesh is None or len(mesh.faces) <= MAX_TRIANGLE_COUNT:
+        return result, mesh
+    original = len(mesh.faces)
+    try:
+        simplified = mesh.simplify_quadric_decimation(face_count=ANALYSIS_TARGET_TRIANGLES)
+        if not isinstance(simplified, trimesh.Trimesh) or len(simplified.faces) == 0:
+            raise ValueError("decimation produced no faces")
+    except Exception as e:
+        # Same outcome as before this existed: too detailed for automatic checks.
+        result.issues.append(
+            f"This mesh has {original:,} triangles, above the {MAX_TRIANGLE_COUNT:,}-triangle limit, "
+            f"and could not be simplified for analysis ({e})."
+        )
+        return result, None
+    result.simplified_for_analysis = True
+    result.analysis_triangle_count = int(len(simplified.faces))
+    return result, simplified
+
+
+def _check_mesh_integrity_full(stl_path: str) -> tuple[MeshIntegrityResult, Optional[trimesh.Trimesh]]:
     """
     Validate the mesh for manifold integrity and common STL issues.
 

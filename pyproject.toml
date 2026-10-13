@@ -16,4 +16,5 @@ dependencies = [
     "networkx>=3.0",
     "embreex>=4.4.0",
     "sentry-sdk>=2.64.0",
+    "fast-simplification>=0.1.7",
 ]
