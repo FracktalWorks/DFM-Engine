@@ -40,12 +40,18 @@ from starlette.middleware.base import BaseHTTPMiddleware
 WINDOW_SECONDS = 60
 MAX_REQUESTS_PER_WINDOW = 10
 
-# Only the upload-driven endpoints need limiting — /health should always be
-# reachable for uptime checks regardless of client traffic.
-_LIMITED_PATHS = {
-    "/analyze", "/overhang", "/thin-walls", "/manifold", "/cavity",
-    "/build-volume", "/auto-orient",
-}
+# Every POST is an upload that runs mesh analysis, so every POST is limited
+# unless listed here. Limiting by default (not by an allow-list of paths) is
+# deliberate: the old allow-list silently missed /support-risk,
+# /warping-risk and /sharp-corners when they were added. GET /health is
+# never limited, so uptime checks always get through.
+# test_dfm.TestRateLimitCoverage fails if a POST route escapes this.
+_EXEMPT_POST_PATHS: frozenset[str] = frozenset()
+
+
+def is_limited(method: str, path: str) -> bool:
+    """True when a request to this route counts against the per-IP limit."""
+    return method.upper() == "POST" and path not in _EXEMPT_POST_PATHS
 
 # Unset by default — fails closed. If this is ever unset on a deployed
 # instance (e.g. a misconfigured Railway env), every caller falls through to
@@ -60,7 +66,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._lock = Lock()
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path not in _LIMITED_PATHS:
+        if not is_limited(request.method, request.url.path):
             return await call_next(request)
 
         if _INTERNAL_KEY and request.headers.get("x-internal-key") == _INTERNAL_KEY:

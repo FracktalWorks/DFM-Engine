@@ -1675,3 +1675,68 @@ class TestLargeMeshSimplification(unittest.TestCase):
         self.assertGreater(report.score, 0)
         self.assertTrue(any("simplified copy" in r for r in report.recommendations))
 
+
+
+class TestRateLimitCoverage(unittest.TestCase):
+    """Every upload endpoint is rate-limited (DFM-Engine #12).
+
+    The old allow-list of paths silently missed /support-risk, /warping-risk
+    and /sharp-corners when they were added; limiting is now the default for
+    every POST, and this class fails if a POST route ever escapes it.
+    """
+
+    def test_every_post_route_is_limited(self):
+        import rate_limit
+        post_paths = [r.path for r in main.app.routes if "POST" in (getattr(r, "methods", None) or set())]
+        self.assertGreaterEqual(len(post_paths), 10)
+        unlimited = [p for p in post_paths if not rate_limit.is_limited("POST", p)]
+        self.assertEqual(unlimited, [], f"POST routes with no rate limit: {unlimited}")
+
+    def test_health_check_is_never_limited(self):
+        import rate_limit
+        self.assertFalse(rate_limit.is_limited("GET", "/health"))
+
+    def test_a_previously_missed_endpoint_returns_429_over_the_limit(self):
+        import rate_limit
+        from starlette.requests import Request
+        from starlette.responses import Response
+
+        middleware = rate_limit.RateLimitMiddleware(app=lambda scope, receive, send: None)
+
+        async def call_next(request):
+            return Response("ok")
+
+        def request():
+            return Request({"type": "http", "method": "POST", "path": "/sharp-corners",
+                            "headers": [], "client": ("203.0.113.7", 50000), "query_string": b""})
+
+        async def run():
+            codes = [(await middleware.dispatch(request(), call_next)).status_code
+                     for _ in range(rate_limit.MAX_REQUESTS_PER_WINDOW + 1)]
+            return codes
+
+        codes = asyncio.run(run())
+        self.assertEqual(codes[:-1], [200] * rate_limit.MAX_REQUESTS_PER_WINDOW)
+        self.assertEqual(codes[-1], 429)
+
+
+class TestAnalyzeErrorMessage(unittest.TestCase):
+    """A failure inside /analyze never echoes internal exception text (DFM-Engine #12)."""
+
+    def test_internal_error_detail_is_not_returned(self):
+        from unittest import mock
+        from fastapi import HTTPException
+
+        box = trimesh.creation.box(extents=[10, 10, 10])
+        upload = UploadFile(file=io.BytesIO(box.export(file_type="stl")), filename="box.stl")
+        with mock.patch.object(main, "check_mesh_integrity",
+                               side_effect=RuntimeError("internal path /srv/secret.db")):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(main.analyze_full(
+                    file=upload, overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
+                    bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+                    rotationXDeg=0.0, rotationYDeg=0.0, rotationZDeg=0.0,
+                ))
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertNotIn("secret", ctx.exception.detail)
+        self.assertNotIn("RuntimeError", ctx.exception.detail)
