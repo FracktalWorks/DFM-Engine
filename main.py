@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 load_dotenv()  # must run before any import reads os.environ (rate_limit.py captures DFM_INTERNAL_KEY at import time)
 
 import hashlib
+import logging
 import os
 import tempfile
 from typing import Optional
@@ -52,6 +53,8 @@ from models import DFMReport
 from scoring import build_report_summary, build_powder_bed_report_summary, build_sla_report_summary
 from rate_limit import RateLimitMiddleware
 import analysis_cache
+
+logger = logging.getLogger(__name__)
 
 # ── Sentry (error tracking, fracktal-ops#201) ────────────────────────────
 # No-op unless SENTRY_DSN is set (local dev, tests). On Cloud Run the DSN is
@@ -421,8 +424,11 @@ async def analyze_full(
         )
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"DFM analysis failed: {e}")
+    except Exception:
+        # Full error goes to the log (and Sentry, via LoggingIntegration);
+        # this is a public endpoint, so the caller gets a fixed message.
+        logger.exception("DFM analysis failed")
+        raise HTTPException(status_code=500, detail="DFM analysis failed. Try again, or contact support if it keeps happening.")
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
