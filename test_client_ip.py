@@ -8,7 +8,9 @@ import unittest
 
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-TRUSTED = re.search(r"--forwarded-allow-ips=(\S+)", pathlib.Path(__file__).with_name("Dockerfile").read_text()).group(1)
+# The real setting, from the CMD line (comments may quote other values).
+_CMD = next(l for l in pathlib.Path(__file__).with_name("Dockerfile").read_text().splitlines() if l.startswith("CMD "))
+TRUSTED = re.search(r"--forwarded-allow-ips=(\S+)", _CMD).group(1)
 
 
 def client_seen(peer: str, xff: str | None) -> str:
