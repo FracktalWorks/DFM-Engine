@@ -1740,3 +1740,77 @@ class TestAnalyzeErrorMessage(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertNotIn("secret", ctx.exception.detail)
         self.assertNotIn("RuntimeError", ctx.exception.detail)
+
+
+class TestUploadTempFileCleanup(unittest.TestCase):
+    """A rejected or failed upload removes its own temp file.
+
+    Callers only delete temp_path in a `finally` that runs after
+    _save_upload_to_temp returns, so a 413, a read error or a client
+    disconnect used to leak the partial file. On Cloud Run /tmp is RAM, so
+    each leak held up to MAX_UPLOAD_BYTES of instance memory.
+    """
+
+    _PARAMS = dict(
+        overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
+        bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+        rotationXDeg=0.0, rotationYDeg=0.0, rotationZDeg=0.0,
+    )
+
+    def _analyze_recording_temp_paths(self, upload):
+        from unittest import mock
+        created = []
+        real_mkstemp = tempfile.mkstemp
+
+        def recording_mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        with mock.patch.object(main.tempfile, "mkstemp", side_effect=recording_mkstemp):
+            try:
+                asyncio.run(main.analyze_full(file=upload, **self._PARAMS))
+            except BaseException as exc:  # noqa: BLE001 -- the test inspects it
+                return exc, created
+        return None, created
+
+    def test_oversized_upload_returns_413_and_leaves_no_temp_file(self):
+        from unittest import mock
+        from fastapi import HTTPException
+
+        upload = UploadFile(file=io.BytesIO(b"\x00" * 4096), filename="big.stl")
+        with mock.patch.object(main, "MAX_UPLOAD_BYTES", 1024):
+            # A single 1 MB read returns all 4 KB at once, over the 1 KB cap.
+            exc, created = self._analyze_recording_temp_paths(upload)
+
+        self.assertIsInstance(exc, HTTPException)
+        self.assertEqual(exc.status_code, 413)
+        self.assertEqual(exc.detail, "File exceeds the 50MB limit.")
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.exists(created[0]), f"leaked temp file: {created[0]}")
+
+    def test_read_error_returns_400_and_leaves_no_temp_file(self):
+        from unittest import mock
+        from fastapi import HTTPException
+
+        upload = UploadFile(file=io.BytesIO(b"\x00" * 4096), filename="part.stl")
+        with mock.patch.object(upload, "read", side_effect=OSError("connection reset")):
+            exc, created = self._analyze_recording_temp_paths(upload)
+
+        self.assertIsInstance(exc, HTTPException)
+        self.assertEqual(exc.status_code, 400)
+        self.assertEqual(exc.detail, "Failed to read uploaded file.")
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.exists(created[0]), f"leaked temp file: {created[0]}")
+
+    def test_cancelled_upload_leaves_no_temp_file(self):
+        """A client disconnect cancels the read; that must not leak either."""
+        from unittest import mock
+
+        upload = UploadFile(file=io.BytesIO(b"\x00" * 4096), filename="part.stl")
+        with mock.patch.object(upload, "read", side_effect=asyncio.CancelledError()):
+            exc, created = self._analyze_recording_temp_paths(upload)
+
+        self.assertIsInstance(exc, asyncio.CancelledError)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.exists(created[0]), f"leaked temp file: {created[0]}")
