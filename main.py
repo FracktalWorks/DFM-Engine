@@ -108,19 +108,41 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
         raise HTTPException(status_code=400, detail="Only STL files are supported.")
     fd, temp_path = tempfile.mkstemp(suffix=".stl")
     hasher = hashlib.sha256()
+    # Callers only remove temp_path in their own `finally`, which runs after
+    # this function returns. Any failure here (413, read error, a client
+    # disconnect cancelling the await) must remove the partial file itself,
+    # or it leaks -- and on Cloud Run /tmp is RAM, so each leaked upload
+    # holds up to MAX_UPLOAD_BYTES of instance memory until it restarts.
     try:
-        size = 0
-        with os.fdopen(fd, "wb") as f:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
-                hasher.update(chunk)
-                f.write(chunk)
-    except HTTPException:
+        try:
+            try:
+                f = os.fdopen(fd, "wb")
+            except BaseException:
+                # fdopen never took ownership of fd, so close it here (it
+                # must be closed before os.remove works on Windows).
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            size = 0
+            with f:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
+                    hasher.update(chunk)
+                    f.write(chunk)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Failed to read uploaded file.")
+    except BaseException:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
         raise
-    except Exception:
-        raise HTTPException(status_code=400, detail="Failed to read uploaded file.")
     return temp_path, hasher.hexdigest()
 
 
