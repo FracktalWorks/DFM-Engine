@@ -38,7 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 
 from checks.mesh_integrity import check_mesh_integrity
-from checks.wall_thickness import check_thin_walls
+from checks.wall_thickness import MAX_SAMPLE_COUNT, check_thin_walls
 from checks.overhang import analyze_overhangs
 from checks.cavity import check_cavities
 from checks.sharp_corners import check_sharp_corners
@@ -205,7 +205,7 @@ async def analyze_full(
     file: UploadFile = File(..., description="STL file to analyze"),
     overhangThreshold: Optional[float] = Form(None, description="Explicit override — takes precedence over materialKey"),
     thinWallLimit: Optional[float] = Form(None, description="Explicit override — takes precedence over materialKey"),
-    thinWallSamples: int = Form(1000),
+    thinWallSamples: int = Form(1000, ge=1, le=MAX_SAMPLE_COUNT),
     bedX: float = Form(None, description="Optional — bed X dimension in mm, enables the build-volume check"),
     bedY: float = Form(None),
     bedZ: float = Form(None),
@@ -491,7 +491,7 @@ async def endpoint_overhang(file: UploadFile = File(...), threshold: float = For
 
 
 @app.post("/thin-walls")
-async def endpoint_thin_walls(file: UploadFile = File(...), limit: float = Form(0.4), samples: int = Form(1000)):
+async def endpoint_thin_walls(file: UploadFile = File(...), limit: float = Form(0.4), samples: int = Form(1000, ge=1, le=MAX_SAMPLE_COUNT)):
     temp_path, _ = await _save_upload_to_temp(file)
     try:
         _, mesh = await run_in_threadpool(check_mesh_integrity, temp_path)

@@ -12,6 +12,13 @@ from models import ThinRegion, ThinWallResult
 
 MAX_FACE_INDICES = 10_000  # generous cap for plain-int lists (cheap vs. [x,y,z] location arrays)
 
+# Upper bound on sample_count accepted from a request (/thin-walls `samples`,
+# /analyze `thinWallSamples`). Every point becomes a ray cast, so an unbounded
+# value lets one request exhaust memory. No real caller goes near this: the
+# fracktal-ops backend never sends either field (the default, 1000, applies)
+# and the tests use 200. 20x the default keeps room for a denser manual check.
+MAX_SAMPLE_COUNT = 20_000
+
 
 def check_thin_walls(
     mesh: trimesh.Trimesh,
