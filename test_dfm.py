@@ -1814,3 +1814,221 @@ class TestUploadTempFileCleanup(unittest.TestCase):
         self.assertIsInstance(exc, asyncio.CancelledError)
         self.assertEqual(len(created), 1)
         self.assertFalse(os.path.exists(created[0]), f"leaked temp file: {created[0]}")
+
+
+def _asgi_post(path, fields, file_bytes=None, client_ip="198.51.100.1"):
+    """POST multipart form data through the real ASGI app (main.app), so
+    FastAPI's own request validation runs -- httpx/TestClient aren't
+    installed in this venv. Returns (status_code, body_bytes). If the app
+    raises after ServerErrorMiddleware has sent a 500, the 500 is returned."""
+    boundary = "dfm-test-boundary"
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+        for k, v in fields.items()
+    ]
+    if file_bytes is not None:
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="part.stl"\r\n'
+            f'Content-Type: application/octet-stream\r\n\r\n'.encode() + file_bytes + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": path, "raw_path": path.encode(),
+        "root_path": "", "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": (client_ip, 50000), "server": ("testserver", 80),
+    }
+    result = {"status": None, "body": b""}
+
+    async def run():
+        done = asyncio.Event()
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                result["status"] = message["status"]
+            elif message["type"] == "http.response.body":
+                result["body"] += message.get("body", b"")
+                if not message.get("more_body", False):
+                    done.set()
+
+        try:
+            await main.app(scope, receive, send)
+        except Exception:
+            if result["status"] is None:
+                raise
+
+    asyncio.run(run())
+    return result["status"], result["body"]
+
+
+class TestSampleCountBounds(unittest.TestCase):
+    """/thin-walls `samples` and /analyze `thinWallSamples` are bounded
+    (DFM-Engine B13). Each value becomes a surface sample and a ray cast, so
+    an unbounded count let one request exhaust memory. Out-of-range values
+    must be rejected with 422 by FastAPI's validation, before any sampling."""
+
+    _ip_counter = 0
+
+    def setUp(self):
+        analysis_cache._cache.clear()
+        self.stl = trimesh.creation.box(extents=[20, 20, 20]).export(file_type="stl")
+
+    def _post(self, path, **fields):
+        # A fresh client IP per request keeps the app's shared rate limiter
+        # out of these tests.
+        TestSampleCountBounds._ip_counter += 1
+        n = TestSampleCountBounds._ip_counter
+        return _asgi_post(path, fields, self.stl, client_ip=f"198.51.{n // 250}.{n % 250 + 1}")
+
+    def _assert_rejected_without_sampling(self, path, **fields):
+        from unittest import mock
+        with mock.patch("trimesh.sample.sample_surface",
+                        side_effect=AssertionError("sample_surface must not run")) as spy:
+            status, body = self._post(path, **fields)
+        self.assertEqual(status, 422, body)
+        spy.assert_not_called()
+
+    def _assert_accepted_with(self, path, expected_count, **fields):
+        from unittest import mock
+        with mock.patch("trimesh.sample.sample_surface", wraps=trimesh.sample.sample_surface) as spy:
+            status, body = self._post(path, **fields)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(spy.call_args.args[1], expected_count)
+
+    def test_limit_is_well_above_the_default(self):
+        from checks.wall_thickness import MAX_SAMPLE_COUNT
+        self.assertGreaterEqual(MAX_SAMPLE_COUNT, 10 * 1000)
+
+    def test_thin_walls_rejects_a_huge_sample_count(self):
+        self._assert_rejected_without_sampling("/thin-walls", samples=100_000_000)
+
+    def test_thin_walls_rejects_one_over_the_limit(self):
+        from checks.wall_thickness import MAX_SAMPLE_COUNT
+        self._assert_rejected_without_sampling("/thin-walls", samples=MAX_SAMPLE_COUNT + 1)
+
+    def test_thin_walls_rejects_zero_and_negative_counts(self):
+        self._assert_rejected_without_sampling("/thin-walls", samples=0)
+        self._assert_rejected_without_sampling("/thin-walls", samples=-5)
+
+    def test_thin_walls_accepts_the_default_and_the_limit(self):
+        from checks.wall_thickness import MAX_SAMPLE_COUNT
+        self._assert_accepted_with("/thin-walls", 1000)
+        self._assert_accepted_with("/thin-walls", MAX_SAMPLE_COUNT, samples=MAX_SAMPLE_COUNT)
+
+    def test_analyze_rejects_a_huge_thin_wall_sample_count(self):
+        self._assert_rejected_without_sampling("/analyze", thinWallSamples=100_000_000)
+
+    def test_analyze_rejects_one_over_the_limit_and_zero(self):
+        from checks.wall_thickness import MAX_SAMPLE_COUNT
+        self._assert_rejected_without_sampling("/analyze", thinWallSamples=MAX_SAMPLE_COUNT + 1)
+        self._assert_rejected_without_sampling("/analyze", thinWallSamples=0)
+
+    def test_analyze_accepts_the_default_and_the_limit(self):
+        from checks.wall_thickness import MAX_SAMPLE_COUNT
+        self._assert_accepted_with("/analyze", 1000)
+        analysis_cache._cache.clear()
+        self._assert_accepted_with("/analyze", MAX_SAMPLE_COUNT, thinWallSamples=MAX_SAMPLE_COUNT)
+
+
+class TestInternalKeyCheck(unittest.TestCase):
+    """The x-internal-key exemption from the rate limit is compared in
+    constant time and never matches when either side is empty (DFM-Engine B13)."""
+
+    KEY = "correct-internal-key"
+
+    def _key(self, value):
+        from unittest import mock
+        import rate_limit
+        return mock.patch.object(rate_limit, "_INTERNAL_KEY", value)
+
+    def test_correct_key_is_exempt(self):
+        import rate_limit
+        with self._key(self.KEY):
+            self.assertTrue(rate_limit.is_internal_caller(self.KEY))
+
+    def test_wrong_key_is_not_exempt(self):
+        import rate_limit
+        with self._key(self.KEY):
+            self.assertFalse(rate_limit.is_internal_caller("wrong-internal-key"))
+            self.assertFalse(rate_limit.is_internal_caller(self.KEY + "x"))
+            self.assertFalse(rate_limit.is_internal_caller(self.KEY[:-1]))
+
+    def test_empty_header_with_empty_configured_key_is_not_exempt(self):
+        import rate_limit
+        for configured in ("", None):
+            with self._key(configured):
+                self.assertFalse(rate_limit.is_internal_caller(""))
+                self.assertFalse(rate_limit.is_internal_caller(None))
+
+    def test_missing_header_is_not_exempt(self):
+        import rate_limit
+        with self._key(self.KEY):
+            self.assertFalse(rate_limit.is_internal_caller(None))
+            self.assertFalse(rate_limit.is_internal_caller(""))
+
+    def test_non_ascii_header_is_rejected_not_an_error(self):
+        # Starlette decodes headers as latin-1, so a client can send
+        # characters that make hmac.compare_digest raise TypeError on str.
+        import rate_limit
+        with self._key(self.KEY):
+            self.assertFalse(rate_limit.is_internal_caller("\xe9t\xe9"))
+
+    def test_comparison_uses_hmac_compare_digest(self):
+        import hmac
+        from unittest import mock
+        import rate_limit
+        with self._key(self.KEY), \
+                mock.patch("rate_limit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+            self.assertTrue(rate_limit.is_internal_caller(self.KEY))
+            self.assertFalse(rate_limit.is_internal_caller("wrong-internal-key"))
+        self.assertEqual(spy.call_count, 2)
+
+    def _dispatch_codes(self, header_value, count):
+        import rate_limit
+        from starlette.requests import Request
+        from starlette.responses import Response
+
+        middleware = rate_limit.RateLimitMiddleware(app=lambda scope, receive, send: None)
+
+        async def call_next(request):
+            return Response("ok")
+
+        headers = [] if header_value is None else [(b"x-internal-key", header_value)]
+
+        def request():
+            return Request({"type": "http", "method": "POST", "path": "/thin-walls",
+                            "headers": headers, "client": ("203.0.113.9", 50000), "query_string": b""})
+
+        async def run():
+            return [(await middleware.dispatch(request(), call_next)).status_code for _ in range(count)]
+
+        return asyncio.run(run())
+
+    def test_middleware_exempts_only_the_correct_key(self):
+        import hmac
+        from unittest import mock
+        import rate_limit
+        over = rate_limit.MAX_REQUESTS_PER_WINDOW + 1
+        with self._key(self.KEY), \
+                mock.patch("rate_limit.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
+            self.assertEqual(self._dispatch_codes(self.KEY.encode(), over), [200] * over)
+            self.assertTrue(spy.called)
+            self.assertEqual(self._dispatch_codes(b"wrong-internal-key", over)[-1], 429)
+            self.assertEqual(self._dispatch_codes("\xe9t\xe9".encode("latin-1"), over)[-1], 429)
+        with self._key(""):
+            self.assertEqual(self._dispatch_codes(b"", over)[-1], 429)

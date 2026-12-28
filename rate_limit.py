@@ -26,6 +26,7 @@ service-to-service calls aren't stable enough to allowlist reliably across
 local/staging/prod).
 """
 
+import hmac
 import os
 import time
 from collections import defaultdict, deque
@@ -59,6 +60,21 @@ def is_limited(method: str, path: str) -> bool:
 _INTERNAL_KEY = os.environ.get("DFM_INTERNAL_KEY")
 
 
+def is_internal_caller(header_value: str | None) -> bool:
+    """True when the x-internal-key header matches DFM_INTERNAL_KEY.
+
+    Compared in constant time (hmac.compare_digest) so response timing does
+    not reveal how much of a guessed key was right. A missing or empty
+    configured key, or a missing or empty header, is never a match -- an
+    empty key must not exempt a caller that sends an empty header. Both
+    sides are compared as UTF-8 bytes: compare_digest raises TypeError on a
+    str with non-ASCII characters, which a client can put in a header.
+    """
+    if not _INTERNAL_KEY or not header_value:
+        return False
+    return hmac.compare_digest(header_value.encode("utf-8"), _INTERNAL_KEY.encode("utf-8"))
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
@@ -69,7 +85,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not is_limited(request.method, request.url.path):
             return await call_next(request)
 
-        if _INTERNAL_KEY and request.headers.get("x-internal-key") == _INTERNAL_KEY:
+        if is_internal_caller(request.headers.get("x-internal-key")):
             return await call_next(request)
 
         client_ip = request.client.host if request.client else "unknown"
