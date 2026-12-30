@@ -1710,6 +1710,7 @@ class TestAnalyzeStorageKey(unittest.TestCase):
             with self.subTest(key=key):
                 status, body = self._post({"storageKey": self.quote_key}, key=key, client_ip="198.51.100.42")
                 self.assertEqual(status, 403)
+                self.assertEqual(json.loads(body)["error_code"], "STORAGE_KEY_FORBIDDEN")
         self.assertEqual(self.bucket.requested, [])
 
     def test_no_configured_internal_key_means_no_storage_reads(self):
@@ -1731,6 +1732,7 @@ class TestAnalyzeStorageKey(unittest.TestCase):
                 self.assertFalse(storage_source.is_valid_storage_key(key))
                 status, body = self._post({"storageKey": key})
                 self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body)["error_code"], "STORAGE_KEY_INVALID")
         self.assertEqual(self.bucket.requested, [])
 
     def test_file_and_key_together_is_400(self):
@@ -1761,8 +1763,9 @@ class TestAnalyzeStorageKey(unittest.TestCase):
         self.assertTrue(created and not any(os.path.exists(p) for p in created))
 
     def test_missing_object_is_404(self):
-        status, _ = self._post({"storageKey": "quote/" + "0" * 64 + ".stl"})
+        status, body = self._post({"storageKey": "quote/" + "0" * 64 + ".stl"})
         self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error_code"], "STORAGE_OBJECT_MISSING")
 
     def test_storage_error_is_503_without_internals(self):
         class Forbidden(Exception):
@@ -1772,6 +1775,7 @@ class TestAnalyzeStorageKey(unittest.TestCase):
         with self.assertLogs("main", level="ERROR"):
             status, body = self._post({"storageKey": self.quote_key})
         self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)["error_code"], "STORAGE_UNAVAILABLE")
         self.assertNotIn(b"sa-123", body)
 
     def test_error_while_streaming_is_503(self):
@@ -1779,6 +1783,7 @@ class TestAnalyzeStorageKey(unittest.TestCase):
         with self.assertLogs("main", level="ERROR"):
             status, body = self._post({"storageKey": self.quote_key})
         self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)["error_code"], "STORAGE_UNAVAILABLE")
         self.assertNotIn(b"10.0.0.7", body)
 
     def test_no_bucket_configured_is_503(self):

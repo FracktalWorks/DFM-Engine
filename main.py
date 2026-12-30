@@ -35,6 +35,7 @@ from typing import Annotated, Optional
 import numpy as np
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from checks.mesh_integrity import check_mesh_integrity
@@ -147,6 +148,21 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
     return temp_path, hasher.hexdigest()
 
 
+class StorageRequestError(Exception):
+    """A storageKey request refused or failed for a storage reason. The
+    response carries error_code so the backend can tell it from a DFM fault:
+    it sends the part to staff and does not count it as a DFM outage."""
+
+    def __init__(self, status_code: int, error_code: str, message: str):
+        super().__init__(message)
+        self.status_code, self.error_code, self.message = status_code, error_code, message
+
+
+@app.exception_handler(StorageRequestError)
+async def _storage_request_error(_request, exc: StorageRequestError):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.message, "error_code": exc.error_code})
+
+
 async def _save_storage_object_to_temp(storage_key: str) -> tuple[str, str]:
     """The /analyze `storageKey` path: stream the backend's stored model from
     the uploads bucket to a temp file (storage_source.py). Same return value,
@@ -169,11 +185,11 @@ async def _save_storage_object_to_temp(storage_key: str) -> tuple[str, str]:
         except storage_source.StorageObjectTooLarge:
             raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
         except storage_source.StorageObjectMissing:
-            raise HTTPException(status_code=404, detail="No stored file under that storageKey.")
+            raise StorageRequestError(404, "STORAGE_OBJECT_MISSING", "No stored file under that storageKey.")
         except storage_source.StorageUnavailable as e:
             # The cause (bucket, permission, outage) goes to the log only.
             logger.error("Could not read %s from storage: %s", storage_key, e)
-            raise HTTPException(status_code=503, detail="Could not read the file from storage. Try again shortly.")
+            raise StorageRequestError(503, "STORAGE_UNAVAILABLE", "Could not read the file from storage. Try again shortly.")
     except BaseException:
         try:
             os.remove(temp_path)
@@ -194,9 +210,9 @@ async def _model_to_temp(
         if file is not None:
             raise HTTPException(status_code=400, detail="Send either file or storageKey, not both.")
         if not is_internal_caller(internal_key):
-            raise HTTPException(status_code=403, detail="storageKey is accepted only from the Fracktal backend.")
+            raise StorageRequestError(403, "STORAGE_KEY_FORBIDDEN", "storageKey is accepted only from the Fracktal backend.")
         if not storage_source.is_valid_storage_key(storage_key):
-            raise HTTPException(status_code=400, detail="Invalid storageKey.")
+            raise StorageRequestError(400, "STORAGE_KEY_INVALID", "Invalid storageKey.")
         return await _save_storage_object_to_temp(storage_key)
     if file is None:
         raise HTTPException(status_code=422, detail="file or storageKey is required.")
