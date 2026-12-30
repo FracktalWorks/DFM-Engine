@@ -30,11 +30,12 @@ import hashlib
 import logging
 import os
 import tempfile
-from typing import Optional
+from typing import Annotated, Optional
 
 import numpy as np
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from checks.mesh_integrity import check_mesh_integrity
@@ -51,8 +52,9 @@ from checks.checks_sla import check_drain_holes, check_cupping_risk
 from material_thresholds import resolve_thresholds, resolve_support_thresholds
 from models import DFMReport
 from scoring import build_report_summary, build_powder_bed_report_summary, build_sla_report_summary
-from rate_limit import RateLimitMiddleware
+from rate_limit import RateLimitMiddleware, is_internal_caller
 import analysis_cache
+import storage_source
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +148,77 @@ async def _save_upload_to_temp(file: UploadFile) -> tuple[str, str]:
     return temp_path, hasher.hexdigest()
 
 
+class StorageRequestError(Exception):
+    """A storageKey request refused or failed for a storage reason. The
+    response carries error_code so the backend can tell it from a DFM fault:
+    it sends the part to staff and does not count it as a DFM outage."""
+
+    def __init__(self, status_code: int, error_code: str, message: str):
+        super().__init__(message)
+        self.status_code, self.error_code, self.message = status_code, error_code, message
+
+
+@app.exception_handler(StorageRequestError)
+async def _storage_request_error(_request, exc: StorageRequestError):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.message, "error_code": exc.error_code})
+
+
+async def _save_storage_object_to_temp(storage_key: str) -> tuple[str, str]:
+    """The /analyze `storageKey` path: stream the backend's stored model from
+    the uploads bucket to a temp file (storage_source.py). Same return value,
+    size cap and temp-file cleanup as _save_upload_to_temp."""
+    fd, temp_path = tempfile.mkstemp(suffix=".stl")
+    try:
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            with f:
+                _, sha256_hex = await run_in_threadpool(
+                    storage_source.fetch_to_file, storage_key, f, MAX_UPLOAD_BYTES
+                )
+        except storage_source.StorageObjectTooLarge:
+            raise HTTPException(status_code=413, detail="File exceeds the 50MB limit.")
+        except storage_source.StorageObjectMissing:
+            raise StorageRequestError(404, "STORAGE_OBJECT_MISSING", "No stored file under that storageKey.")
+        except storage_source.StorageUnavailable as e:
+            # The cause (bucket, permission, outage) goes to the log only.
+            logger.error("Could not read %s from storage: %s", storage_key, e)
+            raise StorageRequestError(503, "STORAGE_UNAVAILABLE", "Could not read the file from storage. Try again shortly.")
+    except BaseException:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        raise
+    return temp_path, sha256_hex
+
+
+async def _model_to_temp(
+    file: Optional[UploadFile], storage_key: Optional[str], internal_key: Optional[str]
+) -> tuple[str, str]:
+    """The model for /analyze: an uploaded `file` (anyone), or a `storageKey`
+    in the uploads bucket -- only from the backend, which sends the internal
+    key. This service is public: without that check an anonymous caller
+    could make it read (and spend memory on) objects in the bucket."""
+    if storage_key is not None:
+        if file is not None:
+            raise HTTPException(status_code=400, detail="Send either file or storageKey, not both.")
+        if not is_internal_caller(internal_key):
+            raise StorageRequestError(403, "STORAGE_KEY_FORBIDDEN", "storageKey is accepted only from the Fracktal backend.")
+        if not storage_source.is_valid_storage_key(storage_key):
+            raise StorageRequestError(400, "STORAGE_KEY_INVALID", "Invalid storageKey.")
+        return await _save_storage_object_to_temp(storage_key)
+    if file is None:
+        raise HTTPException(status_code=422, detail="file or storageKey is required.")
+    return await _save_upload_to_temp(file)
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok", "service": "dfm-checker", "version": "1.0.0"}
@@ -224,7 +297,14 @@ def _remap_pose_dependent_locations(overhang, thin_wall, support_risk, warping_r
 
 @app.post("/analyze", response_model=DFMReport)
 async def analyze_full(
-    file: UploadFile = File(..., description="STL file to analyze"),
+    # Exactly one of these two. Annotated defaults (real None) so a direct
+    # Python call that passes only `file` still works.
+    file: Annotated[Optional[UploadFile], File(description="STL file to analyze")] = None,
+    storageKey: Annotated[Optional[str], Form(
+        description="Instead of file, from the Fracktal backend only (needs X-Internal-Key): "
+                    "the model's key in the uploads bucket, quote/<sha256>.stl or order/<sha256>.stl."
+    )] = None,
+    x_internal_key: Annotated[Optional[str], Header(include_in_schema=False)] = None,
     overhangThreshold: Optional[float] = Form(None, description="Explicit override — takes precedence over materialKey"),
     thinWallLimit: Optional[float] = Form(None, description="Explicit override — takes precedence over materialKey"),
     thinWallSamples: int = Form(1000, ge=1, le=MAX_SAMPLE_COUNT),
@@ -253,7 +333,7 @@ async def analyze_full(
 
     thinWallLimit, overhangThreshold = resolve_thresholds(materialKey, thinWallLimit, overhangThreshold, processFamily)
     maxBridgeSpan, warpSafeArea = resolve_support_thresholds(materialKey, process_family=processFamily)
-    temp_path, cache_key = await _save_upload_to_temp(file)
+    temp_path, cache_key = await _model_to_temp(file, storageKey, x_internal_key)
     try:
         # Same file re-analyzed with only a different materialKey (the common
         # "toggle through materials" flow) skips STL re-parsing and, most

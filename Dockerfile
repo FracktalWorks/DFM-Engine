@@ -14,7 +14,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen
 
 # Copy source code (build context = this repo's root, see railway.json)
-COPY main.py models.py scoring.py analysis_cache.py material_thresholds.py rate_limit.py ./
+COPY main.py models.py scoring.py analysis_cache.py material_thresholds.py rate_limit.py storage_source.py ./
 COPY checks/ ./checks/
 
 # Railway provides the PORT env var dynamically

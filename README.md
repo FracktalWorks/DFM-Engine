@@ -26,7 +26,7 @@ uv run uvicorn main:app --port 8006
 ## Test
 
 ```bash
-uv run python -m unittest test_dfm.py -v
+uv run python -m unittest test_dfm.py test_client_ip.py -v
 ```
 
 ## Configuration
@@ -36,6 +36,18 @@ See `.env.example` — `DFM_INTERNAL_KEY` is a shared secret that exempts
 limit; it must match the same value configured in `fracktal-ops`'s backend
 `.env`. Unset, every caller (including the backend) falls back to normal IP
 rate limiting.
+
+`POST /analyze` takes the model either as `file` (anyone) or as `storageKey`
+(the backend only). Cloud Run refuses a request body over 32 MiB, so for a
+31-50 MB model the backend sends its key in the uploads bucket,
+`quote/<sha256>.stl` or `order/<sha256>.stl`, and this service streams the
+object from `GCS_BUCKET` (`storage_source.py`). A `storageKey` is honoured
+only with a valid `X-Internal-Key` (403 otherwise), only those two key
+shapes are read (400 otherwise), the 50 MB cap is checked against the
+object's size before reading, a missing object is a 404 and a storage
+failure a 503. It needs `GCS_BUCKET` set and `roles/storage.objectViewer`
+on that bucket for this service's account; without them only the `file`
+path works.
 
 ## Deploy
 
