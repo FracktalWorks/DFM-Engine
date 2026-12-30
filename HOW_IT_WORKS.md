@@ -24,8 +24,11 @@ process — that isolation is deliberate, see the module docstrings in
 ## 2. Request lifecycle — `POST /analyze`
 
 ```
-UploadFile
-  -> _save_upload_to_temp()               (main.py) — 100MB cap, writes to a temp file
+UploadFile, or storageKey + X-Internal-Key (backend only)
+  -> _model_to_temp()                     (main.py) — exactly one of the two
+       _save_upload_to_temp()             — 50MB cap, writes to a temp file
+       _save_storage_object_to_temp()     — streams quote|order/<sha256>.stl from
+                                            GCS_BUCKET (storage_source.py), same cap
   -> resolve_thresholds(materialKey, ...)  (material_thresholds.py) — see §4
   -> check_mesh_integrity(temp_path)       (checks/mesh_integrity.py) — loads the mesh; M8 runs first
        |

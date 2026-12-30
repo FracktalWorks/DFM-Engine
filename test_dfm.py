@@ -12,6 +12,8 @@ import math
 import time
 import asyncio
 import io
+import hashlib
+import json
 
 import numpy as np
 import trimesh
@@ -32,6 +34,7 @@ from material_thresholds import (
     DEFAULT_MAX_BRIDGE_SPAN_MM, DEFAULT_WARP_SAFE_AREA_MM2,
 )
 import analysis_cache
+import storage_source
 import main
 from starlette.datastructures import UploadFile
 from models import MeshIntegrityResult, OverhangResult, ThinWallResult, CavityResult, SupportRiskResult, WarpingRiskResult, SharpCornerResult, TrappedOverhang, TrappedCavity
@@ -1599,6 +1602,219 @@ class TestUnloadableMeshMessage(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+class _FakeGcsReader(io.BytesIO):
+    def __init__(self, data, bucket):
+        super().__init__(data)
+        self.bucket = bucket
+
+    def read(self, n=-1):
+        self.bucket.read_sizes.append(n)
+        if self.bucket.read_error:
+            raise ConnectionError("connection reset, internal host 10.0.0.7")
+        return super().read(n)
+
+
+class _FakeGcsBlob:
+    def __init__(self, bucket, name):
+        self.bucket, self.name = bucket, name
+
+    @property
+    def size(self):
+        return len(self.bucket.objects[self.name])
+
+    def open(self, mode, chunk_size=None):
+        self.bucket.opened.append((self.name, mode, chunk_size))
+        return _FakeGcsReader(self.bucket.objects[self.name], self.bucket)
+
+
+class _FakeGcsBucket:
+    def __init__(self, objects):
+        self.objects = dict(objects)
+        self.requested, self.opened, self.read_sizes = [], [], []
+        self.get_error = None
+        self.read_error = False
+
+    def get_blob(self, name):
+        self.requested.append(name)
+        if self.get_error:
+            raise self.get_error
+        return _FakeGcsBlob(self, name) if name in self.objects else None
+
+
+class _FakeGcsClient:
+    def __init__(self, bucket):
+        self._bucket = bucket
+        self.bucket_names = []
+
+    def bucket(self, name):
+        self.bucket_names.append(name)
+        return self._bucket
+
+
+class TestAnalyzeStorageKey(unittest.TestCase):
+    """/analyze reads the backend's stored model by its storage key
+    (fracktal-ops Metorite 1588): Cloud Run refuses request bodies over
+    32 MiB, so a 31-50 MB model can't reach this service as bytes.
+
+    This service is public, so the key is honoured only with a valid
+    X-Internal-Key; only quote/<sha256>.stl and order/<sha256>.stl are
+    read; the object is streamed in chunks with the 50 MB cap checked first.
+    """
+
+    KEY = "storage-test-internal-key"
+
+    def setUp(self):
+        from unittest import mock
+        import rate_limit
+        analysis_cache._cache.clear()
+        self.stl = trimesh.creation.box(extents=[20, 20, 20]).export(file_type="stl")
+        self.sha = hashlib.sha256(self.stl).hexdigest()
+        self.quote_key = f"quote/{self.sha}.stl"
+        self.order_key = f"order/{self.sha}.stl"
+        self.bucket = _FakeGcsBucket({self.quote_key: self.stl, self.order_key: self.stl})
+        self.gcs = _FakeGcsClient(self.bucket)
+        for patcher in (
+            mock.patch.object(storage_source, "_client", self.gcs),
+            mock.patch.object(rate_limit, "_INTERNAL_KEY", self.KEY),
+            mock.patch.dict(os.environ, {"GCS_BUCKET": "uploads-test"}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _post(self, fields, key=KEY, file_bytes=None, client_ip="198.51.100.40"):
+        headers = {} if key is None else {"X-Internal-Key": key}
+        return _asgi_post("/analyze", fields, file_bytes=file_bytes, client_ip=client_ip, headers=headers)
+
+    def test_internal_caller_gets_a_report_from_the_stored_object(self):
+        status, body = self._post({"storageKey": self.quote_key})
+        self.assertEqual(status, 200, body[:300])
+        report = json.loads(body)
+        self.assertIn("score", report)
+        self.assertEqual(self.gcs.bucket_names, ["uploads-test"])
+        # Streamed in bounded chunks, never one whole-object read.
+        self.assertEqual(self.bucket.opened, [(self.quote_key, "rb", storage_source.READ_CHUNK_BYTES)])
+        self.assertTrue(all(n == storage_source.READ_CHUNK_BYTES for n in self.bucket.read_sizes))
+        # Cached under the content hash, the same key an upload of these bytes gets.
+        self.assertIsNotNone(analysis_cache.get(self.sha))
+
+    def test_same_report_as_uploading_the_bytes(self):
+        status, by_key = self._post({"storageKey": self.order_key})
+        self.assertEqual(status, 200, by_key[:300])
+        analysis_cache._cache.clear()
+        status, by_file = self._post({}, key=None, file_bytes=self.stl, client_ip="198.51.100.41")
+        self.assertEqual(status, 200, by_file[:300])
+        self.assertEqual(json.loads(by_key)["score"], json.loads(by_file)["score"])
+
+    def test_public_caller_cannot_make_it_read_the_bucket(self):
+        for key in (None, "", "wrong-internal-key", self.KEY + "x"):
+            with self.subTest(key=key):
+                status, body = self._post({"storageKey": self.quote_key}, key=key, client_ip="198.51.100.42")
+                self.assertEqual(status, 403)
+        self.assertEqual(self.bucket.requested, [])
+
+    def test_no_configured_internal_key_means_no_storage_reads(self):
+        from unittest import mock
+        import rate_limit
+        with mock.patch.object(rate_limit, "_INTERNAL_KEY", None):
+            status, _ = self._post({"storageKey": self.quote_key}, key="")
+        self.assertEqual(status, 403)
+        self.assertEqual(self.bucket.requested, [])
+
+    def test_only_the_backends_model_keys_are_read(self):
+        bad = [
+            f"quote/../order/{self.sha}.stl", f"secrets/{self.sha}.stl", f"quote/{self.sha}.STL",
+            f"quote/{self.sha.upper()}.stl", f"quote/direct/{self.sha}.stl", f"/quote/{self.sha}.stl",
+            f"{self.sha}.stl", "quote/x.stl", f"quote/{self.sha}.stl/..",
+        ]
+        for key in bad:
+            with self.subTest(key=key):
+                self.assertFalse(storage_source.is_valid_storage_key(key))
+                status, body = self._post({"storageKey": key})
+                self.assertEqual(status, 400, body)
+        self.assertEqual(self.bucket.requested, [])
+
+    def test_file_and_key_together_is_400(self):
+        status, _ = self._post({"storageKey": self.quote_key}, file_bytes=self.stl)
+        self.assertEqual(status, 400)
+        self.assertEqual(self.bucket.requested, [])
+
+    def test_neither_file_nor_key_is_422(self):
+        status, _ = self._post({"autoOrient": "false"})
+        self.assertEqual(status, 422)
+
+    def test_size_cap_is_checked_before_any_byte_is_read(self):
+        from unittest import mock
+        created = []
+        real_mkstemp = tempfile.mkstemp
+
+        def recording_mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        with mock.patch.object(main, "MAX_UPLOAD_BYTES", len(self.stl) - 1), \
+                mock.patch.object(main.tempfile, "mkstemp", side_effect=recording_mkstemp):
+            status, body = self._post({"storageKey": self.quote_key})
+        self.assertEqual(status, 413)
+        self.assertIn(b"50MB", body)
+        self.assertEqual(self.bucket.opened, [])
+        self.assertTrue(created and not any(os.path.exists(p) for p in created))
+
+    def test_missing_object_is_404(self):
+        status, _ = self._post({"storageKey": "quote/" + "0" * 64 + ".stl"})
+        self.assertEqual(status, 404)
+
+    def test_storage_error_is_503_without_internals(self):
+        class Forbidden(Exception):
+            code = 403
+
+        self.bucket.get_error = Forbidden("sa-123@project.iam.gserviceaccount.com lacks storage.objects.get")
+        with self.assertLogs("main", level="ERROR"):
+            status, body = self._post({"storageKey": self.quote_key})
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"sa-123", body)
+
+    def test_error_while_streaming_is_503(self):
+        self.bucket.read_error = True
+        with self.assertLogs("main", level="ERROR"):
+            status, body = self._post({"storageKey": self.quote_key})
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"10.0.0.7", body)
+
+    def test_no_bucket_configured_is_503(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"GCS_BUCKET": ""}), self.assertLogs("main", level="ERROR"):
+            status, _ = self._post({"storageKey": self.quote_key})
+        self.assertEqual(status, 503)
+        self.assertEqual(self.bucket.requested, [])
+
+    def test_direct_call_with_only_a_file_is_unchanged(self):
+        upload = UploadFile(file=io.BytesIO(self.stl), filename="box.stl")
+        report = asyncio.run(main.analyze_full(
+            file=upload, overhangThreshold=None, thinWallLimit=None, thinWallSamples=200,
+            bedX=None, bedY=None, bedZ=None, autoOrient=False, materialKey=None, processFamily=None,
+            rotationXDeg=0.0, rotationYDeg=0.0, rotationZDeg=0.0,
+        ))
+        self.assertIsNotNone(report.score)
+        self.assertEqual(self.bucket.requested, [])
+
+
+class TestDockerfileCopiesEveryModule(unittest.TestCase):
+    """The image COPYs files one by one; a new top-level module left out
+    builds fine and then fails every request with ModuleNotFoundError."""
+
+    def test_every_top_level_module_is_copied(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "Dockerfile"), encoding="utf-8") as f:
+            copied = {
+                token
+                for line in f if line.startswith("COPY ") and "--from=" not in line
+                for token in line.split()[1:-1]
+            }
+        modules = {n for n in os.listdir(here) if n.endswith(".py") and not n.startswith("test_")}
+        self.assertEqual(modules - copied, set())
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1816,7 +2032,7 @@ class TestUploadTempFileCleanup(unittest.TestCase):
         self.assertFalse(os.path.exists(created[0]), f"leaked temp file: {created[0]}")
 
 
-def _asgi_post(path, fields, file_bytes=None, client_ip="198.51.100.1"):
+def _asgi_post(path, fields, file_bytes=None, client_ip="198.51.100.1", headers=None):
     """POST multipart form data through the real ASGI app (main.app), so
     FastAPI's own request validation runs -- httpx/TestClient aren't
     installed in this venv. Returns (status_code, body_bytes). If the app
@@ -1841,6 +2057,7 @@ def _asgi_post(path, fields, file_bytes=None, client_ip="198.51.100.1"):
             (b"host", b"testserver"),
             (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
             (b"content-length", str(len(body)).encode()),
+            *[(k.lower().encode(), v.encode("latin-1")) for k, v in (headers or {}).items()],
         ],
         "client": (client_ip, 50000), "server": ("testserver", 80),
     }
